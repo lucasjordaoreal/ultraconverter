@@ -273,28 +273,13 @@ fn header(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, settings: &mut Se
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let old_theme = settings.theme;
-            egui::ComboBox::from_id_salt("theme_choice")
-                .selected_text(match settings.theme {
-                    ThemeChoice::System => "Tema do sistema",
-                    ThemeChoice::Light => "Claro",
-                    ThemeChoice::Dark => "Escuro",
-                })
-                .width(142.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut settings.theme,
-                        ThemeChoice::System,
-                        "Tema do sistema",
-                    );
-                    ui.selectable_value(&mut settings.theme, ThemeChoice::Light, "Claro");
-                    ui.selectable_value(&mut settings.theme, ThemeChoice::Dark, "Escuro");
-                });
+            theme_selector(ui, p, &mut settings.theme);
             if settings.theme != old_theme {
                 apply_theme(ctx, settings.theme);
                 settings.save();
             }
             ui.add_space(10.0);
-            add_files = primary_button(ui, p, "+   Adicionar arquivos").clicked();
+            add_files = add_files_button(ui, p).clicked();
         });
     });
     ui.add_space(7.0);
@@ -475,28 +460,47 @@ fn queue_section(ui: &mut egui::Ui, p: &Palette, queue: &mut ConversionQueue) ->
 fn profiles_section(ui: &mut egui::Ui, p: &Palette, selected: &mut OutputProfile) {
     section_title(ui, p, "O QUE VOCÊ PRECISA?");
     ui.add_space(9.0);
+    let width = ((ui.available_width() - 60.0) / 4.0).max(150.0);
     ui.horizontal_wrapped(|ui| {
         for profile in OutputProfile::ALL {
             let is_selected = *selected == profile;
-            let border = if is_selected { p.accent } else { p.border };
-            let fill = if is_selected {
-                p.accent.gamma_multiply(0.11)
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::click());
+            let fill = if response.hovered() {
+                p.raised
             } else {
                 p.surface
             };
-            let button = egui::Button::new(
-                egui::RichText::new(profile.title())
-                    .strong()
-                    .color(if is_selected { p.accent } else { p.text }),
-            )
-            .fill(fill)
-            .stroke(Stroke::new(
-                if is_selected { 1.5_f32 } else { 1.0_f32 },
-                border,
-            ))
-            .corner_radius(12)
-            .min_size(Vec2::new(205.0, 51.0));
-            if ui.add(button).clicked() {
+            ui.painter().rect_filled(rect, 10.0, fill);
+            ui.painter().rect_stroke(
+                rect,
+                10.0,
+                Stroke::new(1.0_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
+            let indicator = egui::pos2(rect.right() - 17.0, rect.top() + 16.0);
+            ui.painter().circle_stroke(
+                indicator,
+                6.0,
+                Stroke::new(1.2_f32, if is_selected { p.accent } else { p.muted }),
+            );
+            if is_selected {
+                ui.painter().circle_filled(indicator, 3.0, p.accent);
+            }
+            ui.painter().text(
+                rect.left_top() + Vec2::new(13.0, 22.0),
+                egui::Align2::LEFT_CENTER,
+                profile.title(),
+                egui::FontId::proportional(13.0),
+                p.text,
+            );
+            ui.painter().text(
+                rect.left_bottom() + Vec2::new(13.0, -15.0),
+                egui::Align2::LEFT_CENTER,
+                profile_format(profile),
+                egui::FontId::proportional(11.0),
+                p.muted,
+            );
+            if response.clicked() {
                 *selected = profile;
             }
             ui.add_space(3.0);
@@ -831,9 +835,6 @@ fn card(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui::Ui)
         .inner_margin(egui::Margin::symmetric(15, 12))
         .show(ui, add_contents);
 }
-fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
-    ui.add(primary_button_widget(p, text))
-}
 fn primary_button_widget(p: &Palette, text: &str) -> egui::Button<'static> {
     egui::Button::new(
         RichText::new(text.to_owned())
@@ -845,13 +846,119 @@ fn primary_button_widget(p: &Palette, text: &str) -> egui::Button<'static> {
     .min_size(Vec2::new(182.0, 40.0))
 }
 fn quiet_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(p.accent))
-            .fill(p.raised)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(8)
-            .min_size(Vec2::new(100.0, 32.0)),
-    )
+    let width = (text.chars().count() as f32 * 7.0 + 24.0).max(58.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 7.0, p.raised);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        if response.hovered() {
+            p.accent
+        } else {
+            p.muted
+        },
+    );
+    response
+}
+
+fn add_files_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(166.0, 38.0), Sense::click());
+    ui.painter().rect_filled(
+        rect,
+        8.0,
+        if response.hovered() {
+            p.raised
+        } else {
+            p.surface
+        },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.left_center() + Vec2::new(18.0, 0.0);
+    ui.painter().circle_stroke(
+        center,
+        7.0,
+        Stroke::new(
+            1.3_f32,
+            if response.hovered() {
+                p.accent
+            } else {
+                p.muted
+            },
+        ),
+    );
+    ui.painter().line_segment(
+        [center - Vec2::new(3.0, 0.0), center + Vec2::new(3.0, 0.0)],
+        Stroke::new(1.2_f32, p.accent),
+    );
+    ui.painter().line_segment(
+        [center - Vec2::new(0.0, 3.0), center + Vec2::new(0.0, 3.0)],
+        Stroke::new(1.2_f32, p.accent),
+    );
+    ui.painter().text(
+        rect.left_center() + Vec2::new(33.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "Adicionar arquivos",
+        egui::FontId::proportional(13.0),
+        p.text,
+    );
+    response
+}
+
+fn theme_selector(ui: &mut egui::Ui, p: &Palette, selected: &mut ThemeChoice) {
+    let modes = [
+        (ThemeChoice::Dark, "Escuro"),
+        (ThemeChoice::Light, "Claro"),
+        (ThemeChoice::System, "Auto"),
+    ];
+    let width = 58.0;
+    egui::Frame::new()
+        .fill(p.raised)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (mode, label) in modes {
+                    let active = *selected == mode;
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(width, 27.0), Sense::click());
+                    if active || response.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            6.0,
+                            if active { p.surface } else { p.background },
+                        );
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(11.0),
+                        if active { p.text } else { p.muted },
+                    );
+                    if response.clicked() {
+                        *selected = mode;
+                    }
+                }
+            });
+        });
+}
+
+fn profile_format(profile: OutputProfile) -> &'static str {
+    match profile {
+        OutputProfile::UniversalMp4 => "MP4 · H.264 + AAC",
+        OutputProfile::EditingProres => "MOV · ProRes",
+        OutputProfile::ArchiveHevc => "MP4 · HEVC",
+        OutputProfile::WebmAv1 => "WebM · AV1",
+    }
 }
 fn state_label(state: &JobState) -> &str {
     match state {
