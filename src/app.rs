@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use eframe::glow::HasContext as _;
 
 use crate::{
     conversion::{AdvancedOptions, ConversionRequest, FfmpegEngine, MediaEngine},
@@ -23,38 +24,124 @@ struct Palette {
     muted: Color32,
     border: Color32,
     accent: Color32,
+    action: Color32,
     good: Color32,
     warning: Color32,
 }
 
 impl Palette {
     fn from_ctx(ctx: &egui::Context) -> Self {
-        if ctx.style().visuals.dark_mode {
-            Self {
-                background: Color32::from_rgb(25, 27, 33),
-                surface: Color32::from_rgb(33, 36, 44),
-                raised: Color32::from_rgb(42, 45, 54),
-                text: Color32::from_rgb(239, 240, 244),
-                muted: Color32::from_rgb(161, 166, 178),
-                border: Color32::from_rgb(57, 60, 70),
-                accent: ACCENT_DARK,
-                good: Color32::from_rgb(113, 190, 143),
-                warning: Color32::from_rgb(235, 172, 97),
-            }
-        } else {
-            Self {
-                background: Color32::from_rgb(246, 247, 250),
-                surface: Color32::WHITE,
-                raised: Color32::from_rgb(238, 239, 244),
-                text: Color32::from_rgb(35, 37, 44),
-                muted: Color32::from_rgb(105, 109, 121),
-                border: Color32::from_rgb(225, 226, 233),
-                accent: ACCENT,
-                good: Color32::from_rgb(49, 137, 82),
-                warning: Color32::from_rgb(164, 100, 32),
-            }
+        let dark = Self {
+            background: Color32::from_rgb(25, 27, 33),
+            surface: Color32::from_rgb(33, 36, 44),
+            raised: Color32::from_rgb(42, 45, 54),
+            text: Color32::from_rgb(239, 240, 244),
+            muted: Color32::from_rgb(161, 166, 178),
+            border: Color32::from_rgb(57, 60, 70),
+            accent: ACCENT_DARK,
+            action: ACCENT,
+            good: Color32::from_rgb(113, 190, 143),
+            warning: Color32::from_rgb(235, 172, 97),
+        };
+        let light = Self {
+            background: Color32::from_rgb(246, 247, 250),
+            surface: Color32::WHITE,
+            raised: Color32::from_rgb(238, 239, 244),
+            text: Color32::from_rgb(35, 37, 44),
+            muted: Color32::from_rgb(105, 109, 121),
+            border: Color32::from_rgb(225, 226, 233),
+            accent: ACCENT,
+            action: ACCENT,
+            good: Color32::from_rgb(49, 137, 82),
+            warning: Color32::from_rgb(164, 100, 32),
+        };
+        let dark_mode = ctx.style().visuals.dark_mode;
+        let progress = ctx.animate_bool_with_time_and_easing(
+            egui::Id::new("theme_palette_transition"),
+            dark_mode,
+            0.2,
+            smoothstep,
+        );
+        Self::blend(light, dark, progress)
+    }
+
+    fn blend(from: Self, to: Self, t: f32) -> Self {
+        Self {
+            background: mix_color(from.background, to.background, t),
+            surface: mix_color(from.surface, to.surface, t),
+            raised: mix_color(from.raised, to.raised, t),
+            text: mix_color(from.text, to.text, t),
+            muted: mix_color(from.muted, to.muted, t),
+            border: mix_color(from.border, to.border, t),
+            accent: mix_color(from.accent, to.accent, t),
+            action: mix_color(from.action, to.action, t),
+            good: mix_color(from.good, to.good, t),
+            warning: mix_color(from.warning, to.warning, t),
         }
     }
+}
+
+fn mix_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        channel(from.r(), to.r()),
+        channel(from.g(), to.g()),
+        channel(from.b(), to.b()),
+        channel(from.a(), to.a()),
+    )
+}
+
+fn elastic_out(t: f32) -> f32 {
+    if t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    1.0 + 2.0_f32.powf(-10.0 * t) * ((10.0 * t - 0.75) * std::f32::consts::TAU / 3.0).sin()
+}
+
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn spring_bool(ctx: &egui::Context, id: egui::Id, target: bool, duration: f32) -> f32 {
+    ctx.animate_bool_with_time_and_easing(id, target, duration.max(0.36), elastic_out)
+}
+
+fn spring_index(ctx: &egui::Context, id: egui::Id, target: usize, duration: f32) -> f32 {
+    let target = target as f32;
+    let linear = ctx.animate_value_with_time(id.with("position"), target, duration);
+    let (from, _) = ctx.data_mut(|data| {
+        let (previous_from, previous_target) =
+            data.get_temp::<(f32, f32)>(id).unwrap_or((target, target));
+        let from = if previous_target != target {
+            linear
+        } else {
+            previous_from
+        };
+        data.insert_temp(id, (from, target));
+        (from, target)
+    });
+    if from == target {
+        target
+    } else {
+        let progress = ((linear - from) / (target - from)).clamp(0.0, 1.0);
+        from + (target - from) * elastic_out(progress)
+    }
+}
+
+fn slider_rect(rects: &[egui::Rect], position: f32) -> egui::Rect {
+    let last = (rects.len().saturating_sub(1)) as f32;
+    let position = position.clamp(0.0, last);
+    let low = position.floor() as usize;
+    let high = (low + 1).min(rects.len().saturating_sub(1));
+    let center = egui::pos2(
+        egui::lerp(
+            rects[low].center().x..=rects[high].center().x,
+            position - low as f32,
+        ),
+        rects[0].center().y,
+    );
+    egui::Rect::from_center_size(center, rects[0].size())
 }
 
 pub struct UltraConverterApp {
@@ -81,7 +168,10 @@ impl UltraConverterApp {
             advanced_open: false,
             advanced: AdvancedOptions::default(),
             notice: None,
-            hardware: hardware::detect(),
+            hardware: hardware::detect(cc.gl.as_ref().map(|gl| {
+                // GL_RENDERER identifies the adapter active for the app's GPU context.
+                unsafe { gl.get_parameter_string(0x1F01) }
+            })),
         }
     }
 
@@ -187,12 +277,12 @@ impl eframe::App for UltraConverterApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        choose_files |= header(ui, ctx, &p, &mut self.settings);
+                        header(ui, ctx, &p, &mut self.settings);
                         ui.add_space(24.0);
-                        choose_files |= queue_section(ui, &p, &mut self.queue);
-                        ui.add_space(22.0);
+                        choose_files |= queue_section(ui, ctx, &p, &mut self.queue);
+                        ui.add_space(24.0);
                         profiles_section(ui, &p, &mut self.profile);
-                        ui.add_space(18.0);
+                        ui.add_space(16.0);
                         processing_section(ui, &p, &mut self.acceleration, &self.hardware);
                         ui.add_space(12.0);
                         choose_output |= output_section(ui, &p, self.settings.output_dir.as_ref());
@@ -219,18 +309,25 @@ impl eframe::App for UltraConverterApp {
             self.start();
         }
 
-        if !ctx.input(|input| input.raw.hovered_files.is_empty()) {
+        let dragging_files = !ctx.input(|input| input.raw.hovered_files.is_empty());
+        let drop_progress = spring_bool(
+            ctx,
+            egui::Id::new("file_drop_overlay"),
+            dragging_files,
+            0.18,
+        );
+        if drop_progress > 0.005 {
             let rect =
                 ctx.input(|input| input.viewport().inner_rect.unwrap_or(egui::Rect::NOTHING));
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("drop_overlay"),
             ));
-            painter.rect_filled(rect, 0, p.accent.gamma_multiply(0.12));
+            painter.rect_filled(rect, 0, p.accent.gamma_multiply(0.12 * drop_progress));
             painter.rect_stroke(
                 rect.shrink(10.0),
                 18,
-                Stroke::new(2.0_f32, p.accent),
+                Stroke::new(2.0_f32 * drop_progress, p.accent),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -244,19 +341,8 @@ impl eframe::App for UltraConverterApp {
     }
 }
 
-fn header(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, settings: &mut Settings) -> bool {
-    let mut add_files = false;
+fn header(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, settings: &mut Settings) {
     ui.horizontal_wrapped(|ui| {
-        let (logo, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
-        ui.painter()
-            .rect_filled(logo, 11.0, p.accent.gamma_multiply(0.16));
-        ui.painter().text(
-            logo.center(),
-            egui::Align2::CENTER_CENTER,
-            "U",
-            egui::FontId::proportional(21.0),
-            p.accent,
-        );
         ui.vertical(|ui| {
             ui.label(
                 RichText::new("ULTRACONVERTER")
@@ -266,7 +352,7 @@ fn header(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, settings: &mut Se
             );
             ui.label(
                 RichText::new("Mídia pronta para qualquer fluxo.")
-                    .size(24.0)
+                    .size(26.0)
                     .strong()
                     .color(p.text),
             );
@@ -278,8 +364,6 @@ fn header(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, settings: &mut Se
                 apply_theme(ctx, settings.theme);
                 settings.save();
             }
-            ui.add_space(10.0);
-            add_files = add_files_button(ui, p).clicked();
         });
     });
     ui.add_space(7.0);
@@ -288,14 +372,18 @@ fn header(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, settings: &mut Se
             .size(14.0)
             .color(p.muted),
     );
-    add_files
 }
 
-fn queue_section(ui: &mut egui::Ui, p: &Palette, queue: &mut ConversionQueue) -> bool {
+fn queue_section(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    p: &Palette,
+    queue: &mut ConversionQueue,
+) -> bool {
     let count = queue.items.len();
     let mut add_files = false;
     ui.horizontal(|ui| {
-        section_title(ui, p, "ARQUIVOS");
+        section_title(ui, p, "Arquivos");
         ui.label(
             RichText::new(format!("{count} na fila"))
                 .size(12.0)
@@ -311,12 +399,14 @@ fn queue_section(ui: &mut egui::Ui, p: &Palette, queue: &mut ConversionQueue) ->
 
     if queue.items.is_empty() {
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 175.0), Sense::click());
-        let fill = if response.hovered() {
-            p.raised
-        } else {
-            p.surface
-        };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 135.0), Sense::click());
+        let hover = spring_bool(
+            ctx,
+            egui::Id::new("empty_dropzone_hover"),
+            response.hovered(),
+            0.14,
+        );
+        let fill = mix_color(p.surface, p.raised, hover);
         ui.painter().rect_filled(rect, 16, fill);
         ui.painter().rect_stroke(
             rect,
@@ -458,21 +548,39 @@ fn queue_section(ui: &mut egui::Ui, p: &Palette, queue: &mut ConversionQueue) ->
 }
 
 fn profiles_section(ui: &mut egui::Ui, p: &Palette, selected: &mut OutputProfile) {
-    section_title(ui, p, "O QUE VOCÊ PRECISA?");
+    section_title(ui, p, "Formato de saída");
     ui.add_space(9.0);
     let width = ((ui.available_width() - 60.0) / 4.0).max(150.0);
     ui.horizontal_wrapped(|ui| {
         for profile in OutputProfile::ALL {
             let is_selected = *selected == profile;
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::click());
-            let fill = if response.hovered() {
-                p.raised
+            let selected_progress =
+                spring_bool(ui.ctx(), response.id.with("selected"), is_selected, 0.5);
+            let hover_progress = spring_bool(
+                ui.ctx(),
+                response.id.with("hover"),
+                response.hovered(),
+                0.16,
+            );
+            let fill = mix_color(
+                mix_color(p.surface, p.raised, hover_progress),
+                p.accent.gamma_multiply(0.09),
+                selected_progress,
+            );
+            let bounce = if is_selected {
+                (selected_progress - 1.0).max(0.0)
             } else {
-                p.surface
+                selected_progress.min(0.0)
             };
-            ui.painter().rect_filled(rect, 10.0, fill);
+            let scale_y = 1.0 + 0.8 * bounce + 0.018 * hover_progress.clamp(0.0, 1.0);
+            let card_rect = egui::Rect::from_center_size(
+                rect.center() + Vec2::new(0.0, -2.0 * bounce),
+                Vec2::new(rect.width(), rect.height() * scale_y),
+            );
+            ui.painter().rect_filled(card_rect, 10.0, fill);
             ui.painter().rect_stroke(
-                rect,
+                card_rect,
                 10.0,
                 Stroke::new(1.0_f32, p.border),
                 egui::StrokeKind::Inside,
@@ -481,10 +589,11 @@ fn profiles_section(ui: &mut egui::Ui, p: &Palette, selected: &mut OutputProfile
             ui.painter().circle_stroke(
                 indicator,
                 6.0,
-                Stroke::new(1.2_f32, if is_selected { p.accent } else { p.muted }),
+                Stroke::new(1.2_f32, mix_color(p.muted, p.accent, selected_progress)),
             );
-            if is_selected {
-                ui.painter().circle_filled(indicator, 3.0, p.accent);
+            if selected_progress > 0.01 {
+                ui.painter()
+                    .circle_filled(indicator, 3.0 * selected_progress, p.accent);
             }
             ui.painter().text(
                 rect.left_top() + Vec2::new(13.0, 22.0),
@@ -522,17 +631,37 @@ fn processing_section(
 ) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new("Processamento").strong().color(p.text));
+            ui.label(
+                RichText::new("Processamento")
+                    .size(15.0)
+                    .strong()
+                    .color(p.text),
+            );
+            let gpu = hardware
+                .gpu_name
+                .as_deref()
+                .unwrap_or("GPU não identificada");
             let summary = match selected {
                 Acceleration::Automatic if !hardware.gpu_encoders.is_empty() => format!(
-                    "Automático · {} codificadores GPU",
+                    "Automático · {} · {} codificadores GPU",
+                    gpu,
                     hardware.gpu_encoders.len()
                 ),
-                Acceleration::Automatic => "Automático · CPU disponível".into(),
-                Acceleration::Gpu if hardware.gpu_encoders.is_empty() => {
-                    "GPU · Nenhum codificador compatível detectado".into()
+                Acceleration::Automatic if hardware.gpu_name.is_some() => {
+                    format!("Automático · {gpu} detectada · codificação GPU indisponível")
                 }
-                Acceleration::Gpu => "GPU · Codificadores detectados".into(),
+                Acceleration::Automatic => {
+                    "Automático · CPU disponível · GPU não identificada".into()
+                }
+                Acceleration::Gpu
+                    if hardware.gpu_encoders.is_empty() && hardware.gpu_name.is_some() =>
+                {
+                    format!("GPU detectada: {gpu} · codificador FFmpeg indisponível")
+                }
+                Acceleration::Gpu if hardware.gpu_encoders.is_empty() => {
+                    "GPU · Nenhum adaptador ou codificador compatível detectado".into()
+                }
+                Acceleration::Gpu => format!("GPU · {gpu} · Codificadores detectados"),
                 Acceleration::Cpu => "CPU · Processador".into(),
             };
             ui.label(RichText::new(summary).size(12.0).color(p.muted));
@@ -545,6 +674,7 @@ fn processing_section(
 
 fn segmented(ui: &mut egui::Ui, p: &Palette, selected: &mut Acceleration) {
     card(ui, p, |ui| {
+        let mut entries = Vec::new();
         ui.horizontal(|ui| {
             for (mode, label) in [
                 (Acceleration::Cpu, "CPU"),
@@ -552,20 +682,58 @@ fn segmented(ui: &mut egui::Ui, p: &Palette, selected: &mut Acceleration) {
                 (Acceleration::Automatic, "Automático"),
             ] {
                 let active = *selected == mode;
-                let button = egui::Button::new(RichText::new(label).size(12.0).color(if active {
-                    p.text
-                } else {
-                    p.muted
-                }))
-                .fill(if active { p.raised } else { p.surface })
-                .stroke(Stroke::NONE)
-                .corner_radius(7)
-                .min_size(Vec2::new(83.0, 31.0));
-                if ui.add(button).clicked() {
-                    *selected = mode;
-                }
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(83.0, 31.0), Sense::click());
+                let selected_t = spring_bool(ui.ctx(), response.id.with("selected"), active, 0.22);
+                let hover_t = spring_bool(
+                    ui.ctx(),
+                    response.id.with("hover"),
+                    response.hovered(),
+                    0.14,
+                );
+                entries.push((mode, label, rect, response, selected_t, hover_t));
             }
         });
+        let selected_index = match selected {
+            Acceleration::Cpu => 0,
+            Acceleration::Gpu => 1,
+            Acceleration::Automatic => 2,
+        };
+        let slider_position = spring_index(
+            ui.ctx(),
+            ui.id().with("acceleration_slider"),
+            selected_index,
+            0.48,
+        );
+        for (_, _, rect, response, _, hover_t) in &entries {
+            if response.hovered() {
+                ui.painter().rect_filled(
+                    *rect,
+                    7.0,
+                    p.raised.gamma_multiply(0.45 * hover_t.clamp(0.0, 1.0)),
+                );
+            }
+        }
+        ui.painter().rect_filled(
+            slider_rect(
+                &entries.iter().map(|entry| entry.2).collect::<Vec<_>>(),
+                slider_position,
+            ),
+            7.0,
+            p.raised,
+        );
+        for (mode, label, rect, response, selected_t, _) in entries {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(12.0),
+                mix_color(p.muted, p.text, selected_t),
+            );
+            if response.clicked() {
+                *selected = mode;
+            }
+        }
     });
 }
 
@@ -609,6 +777,7 @@ fn advanced_section(
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("Configurações avançadas")
+                        .size(15.0)
                         .strong()
                         .color(p.text),
                 );
@@ -619,22 +788,22 @@ fn advanced_section(
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if quiet_button(
-                    ui,
-                    p,
-                    if *open {
-                        "Recolher  ▴"
-                    } else {
-                        "Personalizar  ▾"
-                    },
-                )
-                .clicked()
-                {
+                if disclosure_button(ui, p, *open).clicked() {
                     *open = !*open;
                 }
             });
         });
-        if *open {
+        let reveal = spring_bool(ui.ctx(), ui.id().with("advanced_body"), *open, 0.3).max(0.0);
+        if reveal > 0.005 {
+            let width = ui.available_width();
+            let top = ui.cursor().min;
+            let visible_height = 330.0 * reveal;
+            let clip = egui::Rect::from_min_size(top, Vec2::new(width, visible_height));
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, visible_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
             ui.add_space(13.0);
             let column_count = if ui.available_width() < 760.0 { 2 } else { 4 };
             egui::Grid::new("advanced_options_grid")
@@ -720,7 +889,9 @@ fn advanced_section(
                 });
             ui.add_space(12.0);
             ui.separator();
-            ui.label(RichText::new(format!("Diagnóstico · CPU {} · {} codificadores GPU encontrados. A compatibilidade final depende dos codecs de cada arquivo.", if hardware.cpu { "disponível" } else { "indisponível" }, hardware.gpu_encoders.len())).size(11.0).color(p.muted));
+            ui.label(RichText::new(format!("Diagnóstico · CPU {} · GPU {} · {} codificadores GPU FFmpeg encontrados. Reconhecimento do adaptador e suporte de codificação são verificados separadamente.", if hardware.cpu { "disponível" } else { "indisponível" }, hardware.gpu_name.as_deref().unwrap_or("não identificada"), hardware.gpu_encoders.len())).size(11.0).color(p.muted));
+                },
+            );
         }
     });
 }
@@ -778,8 +949,7 @@ fn footer(
                 )
             };
             let enabled = count > 0;
-            let button = primary_button_widget(p, &label);
-            start = ui.add_enabled(enabled, button).clicked();
+            start = primary_cta(ui, p, &label, enabled).clicked();
             if count > 0 && ready == 0 {
                 ui.label(
                     RichText::new("Aguardando mecanismo de mídia")
@@ -804,7 +974,7 @@ fn footer(
 }
 
 fn section_title(ui: &mut egui::Ui, p: &Palette, title: &str) {
-    ui.label(RichText::new(title).size(11.0).strong().color(p.muted));
+    ui.label(RichText::new(title).size(15.0).strong().color(p.text));
 }
 fn folder_icon(ui: &mut egui::Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::hover());
@@ -835,80 +1005,104 @@ fn card(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui::Ui)
         .inner_margin(egui::Margin::symmetric(15, 12))
         .show(ui, add_contents);
 }
-fn primary_button_widget(p: &Palette, text: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(text.to_owned())
-            .strong()
-            .color(Color32::WHITE),
-    )
-    .fill(p.accent)
-    .corner_radius(9)
-    .min_size(Vec2::new(182.0, 40.0))
+fn primary_cta(ui: &mut egui::Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(182.0, 40.0), sense);
+    let hover = spring_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        enabled && response.hovered(),
+        0.16,
+    );
+    let pressed = spring_bool(
+        ui.ctx(),
+        response.id.with("pressed"),
+        enabled && response.is_pointer_button_down_on(),
+        0.12,
+    );
+    let hover_bounce = (hover - 1.0).max(0.0);
+    let press_bounce = (pressed - 1.0).max(0.0);
+    let release_pop = if !response.is_pointer_button_down_on() {
+        (-pressed).max(0.0)
+    } else {
+        0.0
+    };
+    let scale_y =
+        1.0 + 0.22 * hover_bounce - 0.035 * pressed - 0.1 * press_bounce + 0.3 * release_pop;
+    let face = egui::Rect::from_center_size(
+        rect.center() + Vec2::new(0.0, -1.5 * hover_bounce),
+        Vec2::new(rect.width(), rect.height() * scale_y),
+    );
+    let fill = if enabled { p.action } else { p.raised };
+    ui.painter().rect_filled(face, 8.0, fill);
+    ui.painter().text(
+        face.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(13.0),
+        if enabled { Color32::WHITE } else { p.muted },
+    );
+    response
 }
 fn quiet_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
     let width = (text.chars().count() as f32 * 7.0 + 24.0).max(58.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 7.0, p.raised);
-    }
+    let hover = spring_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        0.14,
+    );
+    ui.painter()
+        .rect_filled(rect, 7.0, p.raised.gamma_multiply(hover.clamp(0.0, 1.0)));
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::proportional(12.0),
-        if response.hovered() {
-            p.accent
-        } else {
-            p.muted
-        },
+        mix_color(p.muted, p.accent, hover),
     );
     response
 }
 
-fn add_files_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(166.0, 38.0), Sense::click());
-    ui.painter().rect_filled(
-        rect,
-        8.0,
-        if response.hovered() {
-            p.raised
-        } else {
-            p.surface
-        },
+fn disclosure_button(ui: &mut egui::Ui, p: &Palette, open: bool) -> egui::Response {
+    let label = if open { "Recolher" } else { "Personalizar" };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(112.0, 30.0), Sense::click());
+    let hover = spring_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        0.14,
     );
-    ui.painter().rect_stroke(
-        rect,
-        8.0,
-        Stroke::new(1.0_f32, p.border),
-        egui::StrokeKind::Inside,
-    );
-    let center = rect.left_center() + Vec2::new(18.0, 0.0);
-    ui.painter().circle_stroke(
-        center,
-        7.0,
-        Stroke::new(
-            1.3_f32,
-            if response.hovered() {
-                p.accent
-            } else {
-                p.muted
-            },
-        ),
-    );
-    ui.painter().line_segment(
-        [center - Vec2::new(3.0, 0.0), center + Vec2::new(3.0, 0.0)],
-        Stroke::new(1.2_f32, p.accent),
-    );
-    ui.painter().line_segment(
-        [center - Vec2::new(0.0, 3.0), center + Vec2::new(0.0, 3.0)],
-        Stroke::new(1.2_f32, p.accent),
-    );
+    let reveal = spring_bool(ui.ctx(), response.id.with("open"), open, 0.24);
+    ui.painter()
+        .rect_filled(rect, 7.0, p.raised.gamma_multiply(hover.clamp(0.0, 1.0)));
     ui.painter().text(
-        rect.left_center() + Vec2::new(33.0, 0.0),
+        rect.left_center() + Vec2::new(9.0, 0.0),
         egui::Align2::LEFT_CENTER,
-        "Adicionar arquivos",
-        egui::FontId::proportional(13.0),
-        p.text,
+        label,
+        egui::FontId::proportional(12.0),
+        mix_color(p.muted, p.accent, hover),
+    );
+    let center = rect.right_center() + Vec2::new(-11.0, 0.0);
+    let y = egui::lerp(-2.0_f32..=2.0_f32, reveal);
+    ui.painter().line_segment(
+        [
+            center + Vec2::new(-3.0, y - 1.5),
+            center + Vec2::new(0.0, y + 1.5),
+        ],
+        Stroke::new(1.2_f32, p.muted),
+    );
+    ui.painter().line_segment(
+        [
+            center + Vec2::new(0.0, y + 1.5),
+            center + Vec2::new(3.0, y - 1.5),
+        ],
+        Stroke::new(1.2_f32, p.muted),
     );
     response
 }
@@ -925,30 +1119,62 @@ fn theme_selector(ui: &mut egui::Ui, p: &Palette, selected: &mut ThemeChoice) {
         .corner_radius(8)
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
+            let mut entries = Vec::new();
             ui.horizontal(|ui| {
                 for (mode, label) in modes {
                     let active = *selected == mode;
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::new(width, 27.0), Sense::click());
-                    if active || response.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            6.0,
-                            if active { p.surface } else { p.background },
-                        );
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        label,
-                        egui::FontId::proportional(11.0),
-                        if active { p.text } else { p.muted },
+                    let progress = ui.ctx().animate_bool_with_time_and_easing(
+                        response.id.with("active_color"),
+                        active,
+                        0.2,
+                        smoothstep,
                     );
-                    if response.clicked() {
-                        *selected = mode;
-                    }
+                    let hover = spring_bool(
+                        ui.ctx(),
+                        response.id.with("hover"),
+                        response.hovered(),
+                        0.14,
+                    );
+                    entries.push((mode, label, rect, response, progress, hover));
                 }
             });
+            let selected_index = match selected {
+                ThemeChoice::Dark => 0,
+                ThemeChoice::Light => 1,
+                ThemeChoice::System => 2,
+            };
+            let slider_position = spring_index(
+                ui.ctx(),
+                ui.id().with("theme_selector_slider"),
+                selected_index,
+                0.48,
+            );
+            for (_, _, rect, response, _, hover) in &entries {
+                if response.hovered() {
+                    ui.painter().rect_filled(
+                        *rect,
+                        6.0,
+                        mix_color(p.raised, p.background, 0.5 * hover.clamp(0.0, 1.0)),
+                    );
+                }
+            }
+            let rects = entries.iter().map(|entry| entry.2).collect::<Vec<_>>();
+            ui.painter()
+                .rect_filled(slider_rect(&rects, slider_position), 6.0, p.surface);
+            for (mode, label, rect, response, progress, _) in entries {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    mix_color(p.muted, p.text, progress),
+                );
+                if response.clicked() {
+                    *selected = mode;
+                }
+            }
         });
 }
 
@@ -982,11 +1208,11 @@ fn apply_theme(ctx: &egui::Context, theme: ThemeChoice) {
     });
 }
 fn set_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(9.0, 7.0);
-    style.visuals.widgets.noninteractive.corner_radius = 8.into();
-    style.visuals.widgets.inactive.corner_radius = 8.into();
-    style.visuals.widgets.hovered.corner_radius = 8.into();
-    style.visuals.widgets.active.corner_radius = 8.into();
-    ctx.set_style(style);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(9.0, 7.0);
+        style.visuals.widgets.noninteractive.corner_radius = 8.into();
+        style.visuals.widgets.inactive.corner_radius = 8.into();
+        style.visuals.widgets.hovered.corner_radius = 8.into();
+        style.visuals.widgets.active.corner_radius = 8.into();
+    });
 }

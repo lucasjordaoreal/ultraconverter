@@ -8,10 +8,11 @@ pub enum Acceleration {
 #[derive(Clone, Debug)]
 pub struct HardwareInfo {
     pub cpu: bool,
+    pub gpu_name: Option<String>,
     pub gpu_encoders: Vec<String>,
 }
 
-pub fn detect() -> HardwareInfo {
+pub fn detect(gpu_name: Option<String>) -> HardwareInfo {
     // Encoder availability is queried from the linked FFmpeg libraries at runtime.
     #[cfg(feature = "native-ffmpeg")]
     let gpu_encoders = [
@@ -28,8 +29,22 @@ pub fn detect() -> HardwareInfo {
     .collect();
     #[cfg(not(feature = "native-ffmpeg"))]
     let gpu_encoders = Vec::new();
+    let gpu_name = gpu_name.and_then(|name| {
+        let name = name.trim();
+        let software_renderer = [
+            "gdi generic",
+            "microsoft basic render driver",
+            "llvmpipe",
+            "softpipe",
+            "swiftshader",
+        ]
+        .iter()
+        .any(|renderer| name.to_ascii_lowercase().contains(renderer));
+        (!name.is_empty() && !software_renderer).then(|| name.to_owned())
+    });
     HardwareInfo {
         cpu: true,
+        gpu_name,
         gpu_encoders,
     }
 }
