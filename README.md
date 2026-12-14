@@ -4,7 +4,7 @@ Aplicativo desktop em Rust para análise e conversão de mídia. A interface usa
 
 ## Estado atual
 
-Esta primeira base contém uma interface desktop em português, seleção de arquivos e pasta de saída, fila, leitura opcional de contêineres/faixas via libavformat, perfis de saída, preferências locais e consulta opcional dos codificadores disponíveis.
+O aplicativo oferece tema claro/escuro/sistema, seleção e arrastar/soltar arquivos, fila compacta, quatro perfis descritos por objetivo, seletor de CPU/GPU, destino de saída e painel avançado responsivo. A leitura detalhada de contêineres, resolução e faixas usa opcionalmente libavformat; a consulta de codificadores também depende das bibliotecas FFmpeg nativas.
 
 O pipeline de transcodificação ainda não está implementado. O botão sinaliza esse estado com erro e não produz um arquivo falso. Pausa, retomada, execução em lote e aceleração GPU também ainda não foram implementadas. Sem o recurso `native-ffmpeg`, a interface abre, mas a análise detalhada informa que as bibliotecas nativas não estão ativadas.
 
