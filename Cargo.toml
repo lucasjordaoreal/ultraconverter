@@ -1,0 +1,25 @@
+[package]
+name = "ultraconverter"
+version = "0.1.0"
+edition = "2024"
+description = "Conversor universal de arquivos com interface desktop em Rust"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+directories = "6"
+ffmpeg-next = { version = "7", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"], optional = true }
+
+[features]
+default = []
+native-ffmpeg = ["dep:ffmpeg-next"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
