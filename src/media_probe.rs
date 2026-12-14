@@ -20,6 +20,7 @@ pub enum ProbeError {
     MissingFile,
     #[error("Não foi possível ler os detalhes do arquivo: {0}")]
     Io(#[from] std::io::Error),
+    #[cfg(feature = "native-ffmpeg")]
     #[error("Não foi possível analisar o contêiner: {0}")]
     Ffmpeg(String),
     #[error("Análise nativa indisponível. Compile com o recurso native-ffmpeg e instale as bibliotecas FFmpeg.")]

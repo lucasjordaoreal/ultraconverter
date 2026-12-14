@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::{hardware::Acceleration, profiles::OutputProfile};
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "native-ffmpeg"), allow(dead_code))]
 pub struct ConversionRequest {
     pub input: PathBuf,
     pub output: PathBuf,
@@ -14,8 +15,10 @@ pub struct ConversionRequest {
 pub enum ConversionError {
     #[error("O mecanismo FFmpeg vinculado não está disponível: {0}")]
     EngineUnavailable(String),
+    #[cfg(feature = "native-ffmpeg")]
     #[error("Este perfil precisa de um codificador que não está instalado: {0}")]
     EncoderUnavailable(String),
+    #[cfg(feature = "native-ffmpeg")]
     #[error("O processamento falhou: {0}")]
     Processing(String),
 }

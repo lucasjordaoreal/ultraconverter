@@ -155,7 +155,13 @@ impl eframe::App for UltraConverterApp {
                     ui.selectable_value(&mut self.acceleration, Acceleration::Gpu, "GPU");
                     ui.selectable_value(&mut self.acceleration, Acceleration::Cpu, "CPU");
                 });
-                ui.label(RichText::new(if self.hardware.gpu_encoders.is_empty() { "CPU disponível · codificadores de GPU não encontrados".into() } else { format!("CPU e {} codificadores de GPU encontrados", self.hardware.gpu_encoders.len()) }).size(12.0).color(MUTED));
+                let cpu_status = if self.hardware.cpu { "CPU disponível" } else { "CPU indisponível" };
+                let hardware_status = if self.hardware.gpu_encoders.is_empty() {
+                    format!("{cpu_status} · codificadores de GPU não encontrados")
+                } else {
+                    format!("{cpu_status} e {} codificadores de GPU encontrados", self.hardware.gpu_encoders.len())
+                };
+                ui.label(RichText::new(hardware_status).size(12.0).color(MUTED));
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -186,8 +192,8 @@ fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT).corner_radius(9).min_size(Vec2::new(150.0, 40.0)))
 }
 fn state_label(state: &JobState) -> &str { match state {
-    JobState::Ready => "Pronto", JobState::Analyzing => "Analisando", JobState::Converting => "Convertendo",
-    JobState::Completed => "Concluído", JobState::Failed(_) => "Falha", JobState::Canceled => "Cancelado",
+    JobState::Ready => "Pronto", JobState::Analyzing => "Analisando",
+    JobState::Completed => "Concluído", JobState::Failed(_) => "Falha",
 }}
 fn state_color(state: &JobState) -> Color32 { match state {
     JobState::Ready => Color32::from_rgb(124, 201, 154), JobState::Completed => Color32::from_rgb(124, 201, 154),

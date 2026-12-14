@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::media_probe::MediaInfo;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum JobState { Ready, Analyzing, Converting, Completed, Failed(String), Canceled }
+pub enum JobState { Ready, Analyzing, Completed, Failed(String) }
 
 #[derive(Clone, Debug)]
 pub struct QueueItem {
