@@ -8,27 +8,17 @@ pub enum Acceleration {
 #[derive(Clone, Debug)]
 pub struct HardwareInfo {
     pub cpu: bool,
+    pub ffmpeg_available: bool,
     pub gpu_name: Option<String>,
     pub gpu_encoders: Vec<String>,
 }
 
 pub fn detect(gpu_name: Option<String>) -> HardwareInfo {
-    // Encoder availability is queried from the linked FFmpeg libraries at runtime.
-    #[cfg(feature = "native-ffmpeg")]
-    let gpu_encoders = [
-        "h264_nvenc",
-        "hevc_nvenc",
-        "h264_amf",
-        "hevc_amf",
-        "h264_qsv",
-        "hevc_qsv",
-    ]
-    .iter()
-    .filter(|name| ffmpeg_next::encoder::find_by_name(name).is_some())
-    .map(|s| (*s).to_owned())
-    .collect();
-    #[cfg(not(feature = "native-ffmpeg"))]
-    let gpu_encoders = Vec::new();
+    let tools = crate::ffmpeg_cli::FfmpegTools::discover().ok();
+    let gpu_encoders = tools
+        .as_ref()
+        .map(crate::ffmpeg_cli::FfmpegTools::gpu_encoders)
+        .unwrap_or_default();
     let gpu_name = gpu_name.and_then(|name| {
         let name = name.trim();
         let software_renderer = [
@@ -44,6 +34,7 @@ pub fn detect(gpu_name: Option<String>) -> HardwareInfo {
     });
     HardwareInfo {
         cpu: true,
+        ffmpeg_available: tools.is_some(),
         gpu_name,
         gpu_encoders,
     }

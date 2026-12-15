@@ -1,18 +1,18 @@
 # UltraConverter
 
-Aplicativo desktop em Rust para análise e conversão de mídia. A interface usa egui/eframe; análise de contêineres e detecção de codificadores usam bindings Rust para as bibliotecas FFmpeg (libavformat/libavcodec). O projeto não executa o FFmpeg CLI.
+Aplicativo desktop em Rust para análise e conversão de mídia. A interface usa egui/eframe e usa `ffprobe` para ler os arquivos e `ffmpeg` para convertê-los.
 
 ## Estado atual
 
-O aplicativo oferece tema claro/escuro/sistema, seleção e arrastar/soltar arquivos, fila compacta, quatro perfis descritos por objetivo, seletor de CPU/GPU, destino de saída e painel avançado responsivo. A leitura detalhada de contêineres, resolução e faixas usa opcionalmente libavformat; a consulta de codificadores também depende das bibliotecas FFmpeg nativas.
+O aplicativo oferece tema claro/escuro/sistema, seleção e arrastar/soltar arquivos, fila compacta, quatro perfis descritos por objetivo, seletor de CPU/GPU, destino de saída e painel avançado responsivo. No modo automático, tenta um encoder de hardware compatível e recorre à CPU se a GPU não iniciar ou falhar. A opção GPU solicita codificação por hardware e mostra um erro se ela não estiver disponível para o codec escolhido.
 
-O pipeline de transcodificação ainda não está implementado. O botão sinaliza esse estado com erro e não produz um arquivo falso. Pausa, retomada, execução em lote e aceleração GPU também ainda não foram implementadas. Sem o recurso `native-ffmpeg`, a interface abre, mas a análise detalhada informa que as bibliotecas nativas não estão ativadas.
+O programa procura `ffmpeg.exe` e `ffprobe.exe` no `PATH` ou lado a lado. Se estiverem em outro local, configure `FFMPEG_PATH` e `FFPROBE_PATH` com o caminho dos executáveis.
 
 ## Requisitos
 
 - Rust stable (edition 2024)
-- Bibliotecas de desenvolvimento FFmpeg 7.x instaladas e acessíveis ao linker do sistema para ativar a análise nativa
-- No Windows, FFmpeg compartilhado para a mesma arquitetura do aplicativo e variáveis de include/lib configuradas
+- FFmpeg e FFprobe instalados e acessíveis no `PATH`
+- Para codificação GPU, um encoder de hardware compatível com o codec e uma GPU/driver que o suporte
 
 ## Executar
 
@@ -20,17 +20,18 @@ O pipeline de transcodificação ainda não está implementado. O botão sinaliz
 cargo run
 ```
 
-Para ativar a análise e a consulta de codecs via bibliotecas libav*:
+O executável de lançamento para Windows é gerado em `target/release/ultraconverter.exe`:
 
 ```sh
-cargo run --features native-ffmpeg
+cargo build --release
 ```
 
 ## Estrutura
 
 - `app`: interface e fluxo de interação
 - `conversion`: contratos da conversão e adaptador do motor
-- `media_probe`: análise de contêiner e faixas via libavformat
+- `ffmpeg_cli`: descoberta dos executáveis e codificadores
+- `media_probe`: análise de contêiner e faixas via ffprobe
 - `hardware`: consulta de codificadores disponíveis
 - `queue`: fila de arquivos
 - `profiles`: perfis e extensões de saída

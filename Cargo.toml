@@ -12,11 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 directories = "6"
-ffmpeg-next = { version = "7", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"], optional = true }
-
-[features]
-default = []
-native-ffmpeg = ["dep:ffmpeg-next"]
+image = { version = "0.25", default-features = false, features = ["ico"] }
 
 [profile.release]
 lto = "thin"

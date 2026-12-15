@@ -1,6 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde::{Deserialize, Serialize};
+
+use crate::ffmpeg_cli::FfmpegTools;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MediaInfo {
@@ -21,76 +26,91 @@ pub enum ProbeError {
     MissingFile,
     #[error("Não foi possível ler os detalhes do arquivo: {0}")]
     Io(#[from] std::io::Error),
-    #[cfg(feature = "native-ffmpeg")]
-    #[error("Não foi possível analisar o contêiner: {0}")]
+    #[error("Não foi possível analisar o arquivo com FFprobe: {0}")]
     Ffmpeg(String),
-    #[error(
-        "Análise nativa indisponível. Compile com o recurso native-ffmpeg e instale as bibliotecas FFmpeg."
-    )]
-    NativeUnavailable,
 }
 
-/// Reads container and stream metadata through libavformat (never through FFmpeg CLI).
+#[derive(Deserialize)]
+struct ProbeOutput {
+    streams: Option<Vec<ProbeStream>>,
+    format: Option<ProbeFormat>,
+}
+
+#[derive(Deserialize)]
+struct ProbeStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ProbeFormat {
+    format_name: Option<String>,
+    duration: Option<String>,
+}
+
 pub fn inspect(path: &Path) -> Result<MediaInfo, ProbeError> {
     if !path.is_file() {
         return Err(ProbeError::MissingFile);
     }
-    #[cfg(not(feature = "native-ffmpeg"))]
-    {
-        let _ = path;
-        return Err(ProbeError::NativeUnavailable);
+    let tools = FfmpegTools::discover().map_err(ProbeError::Ffmpeg)?;
+    let output = Command::new(tools.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=format_name,duration:stream=codec_type,codec_name,width,height",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Err(ProbeError::Ffmpeg(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
     }
-    #[cfg(feature = "native-ffmpeg")]
-    {
-        ffmpeg_next::init().map_err(|e| ProbeError::Ffmpeg(e.to_string()))?;
-        let input =
-            ffmpeg_next::format::input(path).map_err(|e| ProbeError::Ffmpeg(e.to_string()))?;
-        let size_bytes = std::fs::metadata(path)?.len();
-        let mut video_codec = None;
-        let mut audio_codec = None;
-        let mut resolution = None;
-        let mut video_streams = 0;
-        let mut audio_streams = 0;
-        for stream in input.streams() {
-            let params = stream.parameters();
-            match params.medium() {
-                ffmpeg_next::media::Type::Video => {
-                    video_streams += 1;
-                    video_codec.get_or_insert_with(|| params.id().name().to_owned());
-                    unsafe {
-                        let raw = params.as_ptr();
-                        if (*raw).width > 0 && (*raw).height > 0 {
-                            resolution.get_or_insert(((*raw).width as u32, (*raw).height as u32));
-                        }
-                    }
-                }
-                ffmpeg_next::media::Type::Audio => {
-                    audio_streams += 1;
-                    audio_codec.get_or_insert_with(|| params.id().name().to_owned());
-                }
-                _ => {}
-            }
-        }
-        let duration = input.duration();
-        Ok(MediaInfo {
-            path: path.to_owned(),
-            container: input
-                .format()
-                .name()
-                .split(',')
-                .next()
-                .unwrap_or("desconhecido")
-                .to_owned(),
-            size_bytes,
-            video_codec,
-            audio_codec,
-            resolution,
-            duration_seconds: (duration > 0)
-                .then_some(duration as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE)),
-            video_streams,
-            audio_streams,
-        })
-    }
+
+    let probe: ProbeOutput = serde_json::from_slice(&output.stdout)
+        .map_err(|error| ProbeError::Ffmpeg(format!("resposta inválida: {error}")))?;
+    let streams = probe.streams.unwrap_or_default();
+    let video_streams = streams
+        .iter()
+        .filter(|stream| stream.codec_type.as_deref() == Some("video"))
+        .count();
+    let audio_streams = streams
+        .iter()
+        .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
+        .count();
+    let video = streams
+        .iter()
+        .find(|stream| stream.codec_type.as_deref() == Some("video"));
+    let audio = streams
+        .iter()
+        .find(|stream| stream.codec_type.as_deref() == Some("audio"));
+    let format = probe.format.unwrap_or(ProbeFormat {
+        format_name: None,
+        duration: None,
+    });
+
+    Ok(MediaInfo {
+        path: path.to_owned(),
+        container: format
+            .format_name
+            .unwrap_or_else(|| "desconhecido".into())
+            .split(',')
+            .next()
+            .unwrap_or("desconhecido")
+            .to_owned(),
+        size_bytes: std::fs::metadata(path)?.len(),
+        video_codec: video.and_then(|stream| stream.codec_name.clone()),
+        audio_codec: audio.and_then(|stream| stream.codec_name.clone()),
+        resolution: video.and_then(|stream| Some((stream.width?, stream.height?))),
+        duration_seconds: format.duration.and_then(|duration| duration.parse().ok()),
+        video_streams,
+        audio_streams,
+    })
 }
 
 pub fn format_size(bytes: u64) -> String {

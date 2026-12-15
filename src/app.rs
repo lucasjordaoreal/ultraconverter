@@ -213,7 +213,18 @@ impl UltraConverterApp {
             .find(|item| item.state == JobState::Ready)
             .cloned()
         else {
-            self.notice = Some(("O motor de conversão ainda não está disponível para estes arquivos. Consulte Diagnóstico nas configurações avançadas.".into(), true));
+            let message = self
+                .queue
+                .items
+                .iter()
+                .find_map(|item| match &item.state {
+                    JobState::Failed(error) => Some(error.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    "Adicione um arquivo compatível para iniciar a conversão.".into()
+                });
+            self.notice = Some((message, true));
             return;
         };
         let output_dir = self.settings.output_dir.clone().unwrap_or_else(|| {
@@ -223,7 +234,13 @@ impl UltraConverterApp {
                 .to_owned()
         });
         let mut output = output_dir.join(item.input.file_stem().unwrap_or_default());
-        output.set_extension(self.profile.extension());
+        output.set_extension(match self.advanced.container.as_str() {
+            "MP4" => "mp4",
+            "MOV" => "mov",
+            "MXF" => "mxf",
+            "WebM" => "webm",
+            _ => self.profile.extension(),
+        });
         if output.exists() && !self.settings.overwrite {
             self.notice = Some((
                 format!(
@@ -240,9 +257,20 @@ impl UltraConverterApp {
             profile: self.profile,
             acceleration: self.acceleration,
             advanced: self.advanced.clone(),
+            overwrite: self.settings.overwrite,
         };
         match FfmpegEngine.convert(&request) {
-            Ok(()) => self.notice = Some(("Conversão concluída.".into(), false)),
+            Ok(result) => {
+                let message = if result.used_cpu_fallback {
+                    format!(
+                        "A GPU não concluiu a tarefa; conversão finalizada pela CPU ({}).",
+                        result.video_encoder
+                    )
+                } else {
+                    format!("Conversão concluída com {}.", result.video_encoder)
+                };
+                self.notice = Some((message, false));
+            }
             Err(error) => self.notice = Some((error.to_string(), true)),
         }
     }
@@ -641,28 +669,32 @@ fn processing_section(
                 .gpu_name
                 .as_deref()
                 .unwrap_or("GPU não identificada");
-            let summary = match selected {
-                Acceleration::Automatic if !hardware.gpu_encoders.is_empty() => format!(
-                    "Automático · {} · {} codificadores GPU",
-                    gpu,
-                    hardware.gpu_encoders.len()
-                ),
-                Acceleration::Automatic if hardware.gpu_name.is_some() => {
-                    format!("Automático · {gpu} detectada · codificação GPU indisponível")
+            let summary = if !hardware.ffmpeg_available {
+                "FFmpeg não encontrado · confira a instalação e o PATH".to_owned()
+            } else {
+                match selected {
+                    Acceleration::Automatic if !hardware.gpu_encoders.is_empty() => format!(
+                        "Automático · {} · {} codificadores GPU",
+                        gpu,
+                        hardware.gpu_encoders.len()
+                    ),
+                    Acceleration::Automatic if hardware.gpu_name.is_some() => {
+                        format!("Automático · {gpu} detectada · codificação GPU indisponível")
+                    }
+                    Acceleration::Automatic => {
+                        "Automático · CPU disponível · GPU não identificada".into()
+                    }
+                    Acceleration::Gpu
+                        if hardware.gpu_encoders.is_empty() && hardware.gpu_name.is_some() =>
+                    {
+                        format!("GPU detectada: {gpu} · codificador FFmpeg indisponível")
+                    }
+                    Acceleration::Gpu if hardware.gpu_encoders.is_empty() => {
+                        "GPU · Nenhum adaptador ou codificador compatível detectado".into()
+                    }
+                    Acceleration::Gpu => format!("GPU · {gpu} · Codificadores detectados"),
+                    Acceleration::Cpu => "CPU · Processador".into(),
                 }
-                Acceleration::Automatic => {
-                    "Automático · CPU disponível · GPU não identificada".into()
-                }
-                Acceleration::Gpu
-                    if hardware.gpu_encoders.is_empty() && hardware.gpu_name.is_some() =>
-                {
-                    format!("GPU detectada: {gpu} · codificador FFmpeg indisponível")
-                }
-                Acceleration::Gpu if hardware.gpu_encoders.is_empty() => {
-                    "GPU · Nenhum adaptador ou codificador compatível detectado".into()
-                }
-                Acceleration::Gpu => format!("GPU · {gpu} · Codificadores detectados"),
-                Acceleration::Cpu => "CPU · Processador".into(),
             };
             ui.label(RichText::new(summary).size(12.0).color(p.muted));
         });
@@ -889,7 +921,7 @@ fn advanced_section(
                 });
             ui.add_space(12.0);
             ui.separator();
-            ui.label(RichText::new(format!("Diagnóstico · CPU {} · GPU {} · {} codificadores GPU FFmpeg encontrados. Reconhecimento do adaptador e suporte de codificação são verificados separadamente.", if hardware.cpu { "disponível" } else { "indisponível" }, hardware.gpu_name.as_deref().unwrap_or("não identificada"), hardware.gpu_encoders.len())).size(11.0).color(p.muted));
+            ui.label(RichText::new(format!("Diagnóstico · FFmpeg {} · CPU {} · GPU {} · codificadores disponíveis: {}.", if hardware.ffmpeg_available { "encontrado" } else { "não encontrado" }, if hardware.cpu { "disponível" } else { "indisponível" }, hardware.gpu_name.as_deref().unwrap_or("não identificada"), if hardware.gpu_encoders.is_empty() { "nenhum encoder de hardware".to_owned() } else { hardware.gpu_encoders.join(", ") })).size(11.0).color(p.muted));
                 },
             );
         }
