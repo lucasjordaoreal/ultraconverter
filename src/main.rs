@@ -13,7 +13,7 @@ mod settings;
 fn main() -> eframe::Result {
     logging::initialize();
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1040.0, 720.0])
+        .with_inner_size([1040.0, 810.0])
         .with_min_inner_size([760.0, 560.0])
         .with_title("UltraConverter");
 
