@@ -1,19 +1,45 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::Duration,
+};
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use eframe::glow::HasContext as _;
 
 use crate::{
-    conversion::{AdvancedOptions, ConversionRequest, FfmpegEngine, MediaEngine},
+    conversion::{
+        AdvancedOptions, ConversionProgress, ConversionRequest, ConversionResult, FfmpegEngine,
+    },
     hardware::{self, Acceleration},
-    media_probe::{format_duration, format_size},
+    media_probe::{self, format_duration, format_size, MediaInfo},
     profiles::OutputProfile,
-    queue::{ConversionQueue, JobState},
+    queue::{ConversionQueue, JobState, QueueItem},
     settings::{Settings, ThemeChoice},
 };
 
 const ACCENT: Color32 = Color32::from_rgb(108, 91, 214);
 const ACCENT_DARK: Color32 = Color32::from_rgb(171, 157, 255);
+
+enum AppEvent {
+    AnalysisFinished {
+        id: u64,
+        result: Result<MediaInfo, String>,
+    },
+    ConversionStarted {
+        id: u64,
+    },
+    ConversionProgress {
+        id: u64,
+        progress: ConversionProgress,
+    },
+    ConversionFinished {
+        id: u64,
+        result: Result<ConversionResult, String>,
+    },
+    ConversionBatchFinished,
+}
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -153,6 +179,11 @@ pub struct UltraConverterApp {
     advanced: AdvancedOptions,
     notice: Option<(String, bool)>,
     hardware: hardware::HardwareInfo,
+    event_tx: Sender<AppEvent>,
+    event_rx: Receiver<AppEvent>,
+    conversion_running: bool,
+    batch_completed: usize,
+    batch_failed: usize,
 }
 
 impl UltraConverterApp {
@@ -160,6 +191,7 @@ impl UltraConverterApp {
         let settings = Settings::load();
         apply_theme(&cc.egui_ctx, settings.theme);
         set_style(&cc.egui_ctx);
+        let (event_tx, event_rx) = mpsc::channel();
         Self {
             queue: ConversionQueue::default(),
             settings,
@@ -172,15 +204,33 @@ impl UltraConverterApp {
                 // GL_RENDERER identifies the adapter active for the app's GPU context.
                 unsafe { gl.get_parameter_string(0x1F01) }
             })),
+            event_tx,
+            event_rx,
+            conversion_running: false,
+            batch_completed: 0,
+            batch_failed: 0,
         }
     }
 
-    fn add_files(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        self.queue.add(paths);
-        self.queue.analyze_pending();
+    fn add_files(&mut self, ctx: &egui::Context, paths: impl IntoIterator<Item = PathBuf>) {
+        let pending = self.queue.add(paths);
+        if pending.is_empty() {
+            return;
+        }
+        let sender = self.event_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            for (id, path) in pending {
+                let result = media_probe::inspect(&path).map_err(|error| error.to_string());
+                if sender.send(AppEvent::AnalysisFinished { id, result }).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
     }
 
-    fn choose_files(&mut self) {
+    fn choose_files(&mut self, ctx: &egui::Context) {
         if let Some(paths) = rfd::FileDialog::new()
             .set_title("Adicionar arquivos de mídia")
             .add_filter(
@@ -190,7 +240,7 @@ impl UltraConverterApp {
             .add_filter("Todos os arquivos", &["*"])
             .pick_files()
         {
-            self.add_files(paths);
+            self.add_files(ctx, paths);
             self.notice = None;
         }
     }
@@ -205,79 +255,185 @@ impl UltraConverterApp {
         }
     }
 
-    fn start(&mut self) {
-        let Some(item) = self
+    fn start(&mut self, ctx: &egui::Context) {
+        if self.conversion_running {
+            return;
+        }
+        let candidates = self
             .queue
             .items
             .iter()
-            .find(|item| item.state == JobState::Ready)
+            .filter(|item| can_convert(item))
             .cloned()
-        else {
-            let message = self
-                .queue
-                .items
-                .iter()
-                .find_map(|item| match &item.state {
-                    JobState::Failed(error) => Some(error.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    "Adicione um arquivo compatível para iniciar a conversão.".into()
-                });
-            self.notice = Some((message, true));
-            return;
-        };
-        let output_dir = self.settings.output_dir.clone().unwrap_or_else(|| {
-            item.input
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .to_owned()
-        });
-        let mut output = output_dir.join(item.input.file_stem().unwrap_or_default());
-        output.set_extension(match self.advanced.container.as_str() {
-            "MP4" => "mp4",
-            "MOV" => "mov",
-            "MXF" => "mxf",
-            "WebM" => "webm",
-            _ => self.profile.extension(),
-        });
-        if output.exists() && !self.settings.overwrite {
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
             self.notice = Some((
-                format!(
-                    "O destino {} já existe. Escolha outra pasta para evitar sobrescrever.",
-                    output.display()
-                ),
+                "Nenhum arquivo está pronto para converter. Aguarde a análise ou corrija os arquivos com erro.".into(),
                 true,
             ));
             return;
         }
-        let request = ConversionRequest {
-            input: item.input,
-            output,
-            profile: self.profile,
-            acceleration: self.acceleration,
-            advanced: self.advanced.clone(),
-            overwrite: self.settings.overwrite,
-        };
-        match FfmpegEngine.convert(&request) {
-            Ok(result) => {
-                let message = if result.used_cpu_fallback {
-                    format!(
-                        "A GPU não concluiu a tarefa; conversão finalizada pela CPU ({}).",
-                        result.video_encoder
-                    )
-                } else {
-                    format!("Conversão concluída com {}.", result.video_encoder)
-                };
-                self.notice = Some((message, false));
+
+        let mut requests = Vec::new();
+        self.batch_completed = 0;
+        self.batch_failed = 0;
+        for item in candidates {
+            let output_dir = self.settings.output_dir.clone().unwrap_or_else(|| {
+                item.input
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_owned()
+            });
+            let mut output = output_dir.join(item.input.file_stem().unwrap_or_default());
+            output.set_extension(match self.advanced.container.as_str() {
+                "MP4" => "mp4",
+                "MOV" => "mov",
+                "MXF" => "mxf",
+                "WebM" => "webm",
+                _ => self.profile.extension(),
+            });
+            let request = ConversionRequest {
+                input: item.input,
+                output,
+                profile: self.profile,
+                acceleration: self.acceleration,
+                advanced: self.advanced.clone(),
+                overwrite: self.settings.overwrite,
+                input_duration_seconds: item.info.and_then(|info| info.duration_seconds),
+            };
+            if let Some(queue_item) = self.queue.items.iter_mut().find(|queued| queued.id == item.id) {
+                queue_item.state = JobState::Queued;
             }
-            Err(error) => self.notice = Some((error.to_string(), true)),
+            requests.push((item.id, request));
+        }
+        if requests.is_empty() {
+            self.notice = Some((
+                "Nenhuma conversão foi iniciada: confira os avisos exibidos nos arquivos.".into(),
+                true,
+            ));
+            return;
+        }
+
+        self.conversion_running = true;
+        self.notice = Some((format!("Conversão iniciada para {} arquivo(s).", requests.len()), false));
+        let sender = self.event_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            for (id, request) in requests {
+                if !request.overwrite && request.output.exists() {
+                    let message = format!(
+                        "O destino {} já existe. Escolha outra pasta para evitar sobrescrever.",
+                        request.output.display()
+                    );
+                    let _ = sender.send(AppEvent::ConversionFinished {
+                        id,
+                        result: Err(message),
+                    });
+                    ctx.request_repaint();
+                    continue;
+                }
+                if sender.send(AppEvent::ConversionStarted { id }).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                let result = FfmpegEngine.convert_with_progress(&request, |progress| {
+                    let _ = sender.send(AppEvent::ConversionProgress { id, progress });
+                    ctx.request_repaint();
+                })
+                .map_err(|error| error.to_string());
+                let _ = sender.send(AppEvent::ConversionFinished { id, result });
+                ctx.request_repaint();
+            }
+            let _ = sender.send(AppEvent::ConversionBatchFinished);
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive_events(&mut self) {
+        let events = self.event_rx.try_iter().collect::<Vec<_>>();
+        for event in events {
+            match event {
+                AppEvent::AnalysisFinished { id, result } => {
+                    if let Some(item) = self.queue.items.iter_mut().find(|item| item.id == id) {
+                        match result {
+                            Ok(info) => {
+                                item.info = Some(info);
+                                item.state = JobState::Ready;
+                            }
+                            Err(error) => item.state = JobState::Failed(error),
+                        }
+                    }
+                }
+                AppEvent::ConversionStarted { id } => {
+                    if let Some(item) = self.queue.items.iter_mut().find(|item| item.id == id) {
+                        item.state = JobState::Converting {
+                            percent: None,
+                            elapsed_seconds: 0.0,
+                            media_seconds: 0.0,
+                            total_seconds: item.info.as_ref().and_then(|info| info.duration_seconds),
+                            speed_factor: 0.0,
+                            message: "Preparando a conversão".into(),
+                        };
+                    }
+                }
+                AppEvent::ConversionProgress { id, progress } => {
+                    if let Some(item) = self.queue.items.iter_mut().find(|item| item.id == id) {
+                        item.state = JobState::Converting {
+                            percent: progress.percent,
+                            elapsed_seconds: progress.elapsed_seconds,
+                            media_seconds: progress.media_seconds,
+                            total_seconds: progress.total_seconds,
+                            speed_factor: progress.speed_factor,
+                            message: progress.message,
+                        };
+                    }
+                }
+                AppEvent::ConversionFinished { id, result } => {
+                    match &result {
+                        Ok(_) => self.batch_completed += 1,
+                        Err(_) => self.batch_failed += 1,
+                    }
+                    if let Some(item) = self.queue.items.iter_mut().find(|item| item.id == id) {
+                        let file_name = item.input.file_name().unwrap_or_default().to_string_lossy();
+                        match result {
+                            Ok(result) => {
+                                let message = if result.used_cpu_fallback {
+                                    format!("{file_name}: concluído pela CPU ({}) após tentar a GPU.", result.video_encoder)
+                                } else {
+                                    format!("{file_name}: conversão concluída com {}.", result.video_encoder)
+                                };
+                                item.state = JobState::Complete {
+                                    encoder: result.video_encoder,
+                                    used_cpu_fallback: result.used_cpu_fallback,
+                                };
+                                self.notice = Some((message, false));
+                            }
+                            Err(error) => {
+                                self.notice = Some((format!("{file_name}: {error}"), true));
+                                item.state = JobState::Failed(error);
+                            }
+                        }
+                    }
+                }
+                AppEvent::ConversionBatchFinished => {
+                    self.conversion_running = false;
+                    let completed = self.batch_completed;
+                    let failed = self.batch_failed;
+                    if completed > 0 || failed > 0 {
+                        self.notice = Some((
+                            format!("Lote finalizado: {completed} concluído(s), {failed} com erro."),
+                            failed > 0,
+                        ));
+                    }
+                }
+            }
         }
     }
 }
 
 impl eframe::App for UltraConverterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive_events();
         let dropped = ctx.input(|input| {
             input
                 .raw
@@ -287,54 +443,92 @@ impl eframe::App for UltraConverterApp {
                 .collect::<Vec<_>>()
         });
         if !dropped.is_empty() {
-            self.add_files(dropped);
+            self.add_files(ctx, dropped);
             self.notice = None;
+        }
+        if self.conversion_running
+            || self
+                .queue
+                .items
+                .iter()
+                .any(|item| item.state == JobState::Analyzing)
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
         let p = Palette::from_ctx(ctx);
         let mut choose_files = false;
         let mut choose_output = false;
         let mut start_conversion = false;
 
+        egui::TopBottomPanel::bottom("conversion_footer")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.background)
+                    .inner_margin(egui::Margin::symmetric(26, 12)),
+            )
+            .show(ctx, |ui| {
+                start_conversion |= footer(
+                    ui,
+                    ctx,
+                    &p,
+                    &self.queue,
+                    self.conversion_running,
+                    &mut self.notice,
+                );
+            });
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(p.background)
-                    .inner_margin(egui::Margin::symmetric(34, 25)),
+                    .inner_margin(egui::Margin::symmetric(26, 16)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        header(ui, ctx, &p, &mut self.settings);
-                        ui.add_space(24.0);
-                        choose_files |= queue_section(ui, ctx, &p, &mut self.queue);
-                        ui.add_space(24.0);
-                        profiles_section(ui, &p, &mut self.profile);
-                        ui.add_space(16.0);
-                        processing_section(ui, &p, &mut self.acceleration, &self.hardware);
-                        ui.add_space(12.0);
-                        choose_output |= output_section(ui, &p, self.settings.output_dir.as_ref());
-                        ui.add_space(12.0);
-                        advanced_section(
-                            ui,
-                            &p,
-                            &mut self.advanced_open,
-                            &mut self.advanced,
-                            &self.hardware,
-                        );
-                        ui.add_space(20.0);
-                        start_conversion |= footer(ui, ctx, &p, &self.queue, &mut self.notice);
-                    });
+                header(ui, ctx, &p, &mut self.settings);
+                ui.add_space(12.0);
+                let advanced_height = if self.advanced_open {
+                    if ui.available_width() < 760.0 {
+                        260.0
+                    } else {
+                        175.0
+                    }
+                } else {
+                    0.0
+                };
+                let queue_max_height =
+                    (ui.available_height() - 470.0 - advanced_height).clamp(72.0, 210.0);
+                choose_files |= queue_section(
+                    ui,
+                    ctx,
+                    &p,
+                    &mut self.queue,
+                    self.conversion_running,
+                    queue_max_height,
+                );
+                ui.add_space(12.0);
+                profiles_section(ui, &p, &mut self.profile);
+                ui.add_space(8.0);
+                processing_section(ui, &p, &mut self.acceleration, &self.hardware);
+                ui.add_space(8.0);
+                choose_output |= output_section(ui, &p, self.settings.output_dir.as_ref());
+                ui.add_space(8.0);
+                advanced_section(
+                    ui,
+                    &p,
+                    &mut self.advanced_open,
+                    &mut self.advanced,
+                    &self.hardware,
+                );
             });
 
         if choose_files {
-            self.choose_files();
+            self.choose_files(ctx);
         }
         if choose_output {
             self.choose_output_dir();
         }
         if start_conversion {
-            self.start();
+            self.start(ctx);
         }
 
         let dragging_files = !ctx.input(|input| input.raw.hovered_files.is_empty());
@@ -407,6 +601,8 @@ fn queue_section(
     ctx: &egui::Context,
     p: &Palette,
     queue: &mut ConversionQueue,
+    conversion_running: bool,
+    max_height: f32,
 ) -> bool {
     let count = queue.items.len();
     let mut add_files = false;
@@ -481,7 +677,7 @@ fn queue_section(
     card(ui, p, |ui| {
         let mut remove = None;
         egui::ScrollArea::vertical()
-            .max_height(245.0)
+            .max_height(max_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for item in &queue.items {
@@ -526,18 +722,73 @@ fn queue_section(
                                     info.audio_codec.as_deref().unwrap_or("—")
                                 )
                             } else {
-                                let size = std::fs::metadata(&item.input)
-                                    .map(|m| format_size(m.len()))
-                                    .unwrap_or_else(|_| "—".into());
-                                format!("{ext} · {size}")
+                                format!("{ext} · aguardando análise dos detalhes")
                             };
                             ui.label(RichText::new(details).size(12.0).color(p.muted));
-                            if let JobState::Failed(error) = &item.state {
-                                ui.label(RichText::new(error).size(11.0).color(p.warning));
+                            match &item.state {
+                                JobState::Queued => {
+                                    ui.label(RichText::new("Aguardando sua vez na fila").size(11.0).color(p.muted));
+                                }
+                                JobState::Converting {
+                                    percent,
+                                    elapsed_seconds,
+                                    media_seconds,
+                                    total_seconds,
+                                    speed_factor,
+                                    message,
+                                } => {
+                                    conversion_progress_bar(ui, p, *percent);
+                                    let timing = if let Some(total) = total_seconds {
+                                        format!(
+                                            "{} de {}",
+                                            format_duration(Some(*media_seconds)),
+                                            format_duration(Some(*total))
+                                        )
+                                    } else {
+                                        format!("{} processados", format_duration(Some(*media_seconds)))
+                                    };
+                                    let speed = if *speed_factor > 0.0 {
+                                        format!(" · {:.1}× em tempo real", speed_factor)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let eta = total_seconds
+                                        .as_ref()
+                                        .filter(|_| *speed_factor > 0.0)
+                                        .map(|total| {
+                                            format!(
+                                                " · restante aprox. {}",
+                                                format_duration(Some(((*total - *media_seconds).max(0.0)) / *speed_factor))
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{message} · {timing} · decorrido {}{speed}{eta}",
+                                            format_duration(Some(*elapsed_seconds))
+                                        ))
+                                            .size(11.0)
+                                            .color(p.muted),
+                                    );
+                                }
+                                JobState::Complete { encoder, used_cpu_fallback } => {
+                                    let method = if *used_cpu_fallback { " · finalizado pela CPU" } else { "" };
+                                    ui.label(
+                                        RichText::new(format!("Codificador: {encoder}{method}"))
+                                            .size(11.0)
+                                            .color(p.good),
+                                    );
+                                }
+                                JobState::Failed(error) => {
+                                    ui.label(RichText::new(error).size(11.0).color(p.warning));
+                                }
+                                JobState::Ready | JobState::Analyzing => {}
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if quiet_button(ui, p, "Remover").clicked() {
+                            if matches!(&item.state, JobState::Queued | JobState::Converting { .. }) {
+                                ui.add_space(58.0);
+                            } else if quiet_button(ui, p, "Remover").clicked() {
                                 remove = Some(item.id);
                             }
                             ui.label(
@@ -566,13 +817,64 @@ fn queue_section(
                     .color(p.muted),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if quiet_button(ui, p, "Limpar fila").clicked() {
+                if !conversion_running && quiet_button(ui, p, "Limpar fila").clicked() {
                     queue.items.clear();
+                } else if conversion_running {
+                    ui.label(RichText::new("Conversão em andamento").size(11.0).color(p.muted));
                 }
             });
         });
     });
     add_files
+}
+
+fn conversion_progress_bar(ui: &mut egui::Ui, p: &Palette, percent: Option<f32>) {
+    ui.horizontal(|ui| {
+        let width = ui.available_width().min(360.0).max(80.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 5.0, p.raised);
+
+        if let Some(percent) = percent {
+            let fill_width = rect.width() * percent.clamp(0.0, 1.0);
+            if fill_width > 0.0 {
+                let fill = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.left() + fill_width, rect.bottom()),
+                );
+                painter.rect_filled(fill, 5.0, p.accent);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(fill.left() + 3.0, fill.top() + 2.0),
+                        egui::pos2(
+                            (fill.right() - 3.0).max(fill.left() + 3.0),
+                            fill.top() + 4.0,
+                        ),
+                    ),
+                    1.0,
+                    Color32::WHITE.gamma_multiply(0.28),
+                );
+            }
+            ui.label(
+                RichText::new(format!("{:.0}%", percent.clamp(0.0, 1.0) * 100.0))
+                    .size(11.0)
+                    .strong()
+                    .color(p.accent),
+            );
+        } else {
+            let segment_width = rect.width() * 0.28;
+            let phase = ui.input(|input| input.time) as f32;
+            let offset = ((phase * 0.65).sin() * 0.5 + 0.5) * (rect.width() - segment_width);
+            let segment = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + offset, rect.top()),
+                Vec2::new(segment_width, rect.height()),
+            );
+            painter
+                .with_clip_rect(rect)
+                .rect_filled(segment, 5.0, p.accent);
+            ui.label(RichText::new("Processando").size(11.0).color(p.muted));
+        }
+    });
 }
 
 fn profiles_section(ui: &mut egui::Ui, p: &Palette, selected: &mut OutputProfile) {
@@ -829,7 +1131,12 @@ fn advanced_section(
         if reveal > 0.005 {
             let width = ui.available_width();
             let top = ui.cursor().min;
-            let visible_height = 330.0 * reveal;
+            let body_height = if ui.available_width() < 760.0 {
+                260.0
+            } else {
+                175.0
+            };
+            let visible_height = body_height * reveal;
             let clip = egui::Rect::from_min_size(top, Vec2::new(width, visible_height));
             ui.allocate_ui_with_layout(
                 Vec2::new(width, visible_height),
@@ -849,7 +1156,6 @@ fn advanced_section(
                         &mut options.container,
                         &["Automático", "MP4", "MOV", "MXF", "WebM"],
                     );
-                    ui.end_row();
                     advanced_choice(
                         ui,
                         p,
@@ -864,7 +1170,9 @@ fn advanced_section(
                             "DNxHR",
                         ],
                     );
-                    ui.end_row();
+                    if column_count == 2 {
+                        ui.end_row();
+                    }
                     advanced_choice(
                         ui,
                         p,
@@ -872,7 +1180,6 @@ fn advanced_section(
                         &mut options.audio_codec,
                         &["Automático", "AAC", "Opus", "PCM"],
                     );
-                    ui.end_row();
                     advanced_choice(
                         ui,
                         p,
@@ -888,7 +1195,6 @@ fn advanced_section(
                         &mut options.frame_rate,
                         &["Original", "24 FPS", "25 FPS", "30 FPS", "50 FPS", "60 FPS"],
                     );
-                    ui.end_row();
                     advanced_choice(
                         ui,
                         p,
@@ -902,7 +1208,9 @@ fn advanced_section(
                             "1280 × 720",
                         ],
                     );
-                    ui.end_row();
+                    if column_count == 2 {
+                        ui.end_row();
+                    }
                     advanced_choice(
                         ui,
                         p,
@@ -910,7 +1218,6 @@ fn advanced_section(
                         &mut options.bit_depth,
                         &["Automática", "8 bits", "10 bits", "12 bits"],
                     );
-                    ui.end_row();
                     ui.label(RichText::new("Bitrate").size(12.0).color(p.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut options.bitrate)
@@ -956,39 +1263,37 @@ fn footer(
     ctx: &egui::Context,
     p: &Palette,
     queue: &ConversionQueue,
+    conversion_running: bool,
     notice: &mut Option<(String, bool)>,
 ) -> bool {
     let mut start = false;
-    ui.horizontal(|ui| {
-        let ready = queue
-            .items
-            .iter()
-            .filter(|i| i.state == JobState::Ready)
-            .count();
-        ui.label(
-            RichText::new("Seu arquivo original permanece intacto.")
-                .size(12.0)
-                .color(p.muted),
-        );
+    let ready = queue.items.iter().filter(|item| can_convert(item)).count();
+    let analyzing = queue.items.iter().filter(|item| item.state == JobState::Analyzing).count();
+    let completed = queue.items.iter().filter(|item| matches!(&item.state, JobState::Complete { .. })).count();
+    let failed = queue.items.iter().filter(|item| matches!(&item.state, JobState::Failed(_))).count();
+    ui.horizontal_wrapped(|ui| {
+        let status = if conversion_running {
+            "Conversão em andamento. O progresso de cada vídeo aparece na fila.".to_owned()
+        } else if analyzing > 0 {
+            format!("Analisando {analyzing} arquivo(s); a tela continua disponível durante essa etapa.")
+        } else if !queue.items.is_empty() {
+            format!("{ready} pronto(s) ou para nova tentativa · {completed} concluído(s) · {failed} com erro")
+        } else {
+            "Seu arquivo original permanece intacto.".to_owned()
+        };
+        ui.label(RichText::new(status).size(12.0).color(p.muted));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let count = queue.items.len();
-            let label = if count == 0 {
-                "Converter arquivos".into()
+            let label = if conversion_running {
+                "Conversão em andamento".to_owned()
+            } else if analyzing > 0 {
+                "Aguarde a análise".to_owned()
+            } else if ready > 0 {
+                format!("Converter {ready} {}", if ready == 1 { "arquivo" } else { "arquivos" })
             } else {
-                format!(
-                    "Converter {count} {}",
-                    if count == 1 { "arquivo" } else { "arquivos" }
-                )
+                "Converter arquivos".to_owned()
             };
-            let enabled = count > 0;
+            let enabled = ready > 0 && analyzing == 0 && !conversion_running;
             start = primary_cta(ui, p, &label, enabled).clicked();
-            if count > 0 && ready == 0 {
-                ui.label(
-                    RichText::new("Aguardando mecanismo de mídia")
-                        .size(11.0)
-                        .color(p.warning),
-                );
-            }
         });
     });
     if let Some((message, is_error)) = notice {
@@ -1218,17 +1523,30 @@ fn profile_format(profile: OutputProfile) -> &'static str {
         OutputProfile::WebmAv1 => "WebM · AV1",
     }
 }
-fn state_label(state: &JobState) -> &str {
+fn state_label(state: &JobState) -> String {
     match state {
-        JobState::Ready => "Pronto",
-        JobState::Analyzing => "Analisando",
-        JobState::Failed(_) => "Requer atenção",
+        JobState::Ready => "Pronto".into(),
+        JobState::Analyzing => "Analisando".into(),
+        JobState::Queued => "Na fila".into(),
+        JobState::Converting { percent, .. } => match percent {
+            Some(percent) => format!("Convertendo · {:.0}%", *percent * 100.0),
+            None => "Convertendo".into(),
+        },
+        JobState::Complete { .. } => "Concluído".into(),
+        JobState::Failed(_) => "Requer atenção".into(),
     }
 }
+
+fn can_convert(item: &QueueItem) -> bool {
+    item.state == JobState::Ready
+        || (item.info.is_some() && matches!(&item.state, JobState::Failed(_)))
+}
+
 fn state_color(state: &JobState, p: &Palette) -> Color32 {
     match state {
-        JobState::Ready => p.good,
+        JobState::Ready | JobState::Complete { .. } => p.good,
         JobState::Failed(_) => p.warning,
+        JobState::Converting { .. } => p.accent,
         _ => p.muted,
     }
 }

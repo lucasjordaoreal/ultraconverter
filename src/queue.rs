@@ -2,10 +2,23 @@ use std::path::PathBuf;
 
 use crate::media_probe::MediaInfo;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum JobState {
     Ready,
     Analyzing,
+    Queued,
+    Converting {
+        percent: Option<f32>,
+        elapsed_seconds: f64,
+        media_seconds: f64,
+        total_seconds: Option<f64>,
+        speed_factor: f64,
+        message: String,
+    },
+    Complete {
+        encoder: String,
+        used_cpu_fallback: bool,
+    },
     Failed(String),
 }
 
@@ -24,31 +37,25 @@ pub struct ConversionQueue {
 }
 
 impl ConversionQueue {
-    pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> Vec<(u64, PathBuf)> {
+        let mut added = Vec::new();
         for input in paths {
             if self.items.iter().any(|item| item.input == input) {
                 continue;
             }
             self.next_id += 1;
+            let id = self.next_id;
             self.items.push(QueueItem {
-                id: self.next_id,
+                id,
                 input,
                 info: None,
-                state: JobState::Ready,
+                state: JobState::Analyzing,
             });
-        }
-    }
-    pub fn analyze_pending(&mut self) {
-        for item in self.items.iter_mut().filter(|item| item.info.is_none()) {
-            item.state = JobState::Analyzing;
-            match crate::media_probe::inspect(&item.input) {
-                Ok(info) => {
-                    item.info = Some(info);
-                    item.state = JobState::Ready;
-                }
-                Err(error) => item.state = JobState::Failed(error.to_string()),
+            if let Some(item) = self.items.last() {
+                added.push((id, item.input.clone()));
             }
         }
+        added
     }
     pub fn remove(&mut self, id: u64) {
         self.items.retain(|item| item.id != id);
