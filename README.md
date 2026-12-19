@@ -4,7 +4,11 @@ Aplicativo desktop em Rust para análise e conversão de mídia. A interface usa
 
 ## Estado atual
 
-O aplicativo oferece tema claro/escuro/sistema, seleção e arrastar/soltar arquivos, fila compacta, quatro perfis descritos por objetivo, seletor de CPU/GPU, destino de saída e painel avançado responsivo. No modo automático, tenta um encoder de hardware compatível e recorre à CPU se a GPU não iniciar ou falhar. A opção GPU solicita codificação por hardware e mostra um erro se ela não estiver disponível para o codec escolhido.
+A interface usa fundo #F5F5F5, superfícies #EDEDED, texto #121212, cinza #707070 e azul #00AEED. Uma única área de entrada aceita clique, arrastar e soltar; a fila extensa é paginada em uma janela própria. Os quatro perfis, a aceleração CPU/GPU/Automático e os ajustes técnicos ficam acessíveis sem rolagem na tela principal. O rodapé oferece destino, início e cancelamento da conversão. No modo automático, tenta um encoder de hardware compatível e recorre à CPU se a GPU não iniciar ou falhar. A opção GPU solicita codificação por hardware e mostra um erro se ela não estiver disponível para o codec escolhido.
+
+A tipografia prioriza SF Pro, SF Compact, SF Mono e SF Rounded instaladas no sistema, sem copiar os arquivos de fonte para o projeto. Famílias ausentes usam uma alternativa próxima; botões e seletores têm transições curtas ao passar o mouse, pressionar e selecionar.
+
+Para usar SF Pro Display localmente, coloque uma cópia licenciada de `SFProDisplay-Regular.ttf` em `fonts/` na pasta do UltraConverter. O aplicativo procura primeiro nessa pasta (e junto ao executável) e depois nas fontes instaladas do Windows. Os arquivos de fonte não são distribuídos pelo repositório.
 
 O programa procura `ffmpeg.exe` e `ffprobe.exe` no `PATH` ou lado a lado. Se estiverem em outro local, configure `FFMPEG_PATH` e `FFPROBE_PATH` com o caminho dos executáveis.
 

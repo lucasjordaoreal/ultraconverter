@@ -1,2 +1,6 @@
 /target
 *.log
+animationsframes_ex
+/fonts/*.ttf
+/fonts/*.otf
+/fonts/*.ttc

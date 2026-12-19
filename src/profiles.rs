@@ -13,14 +13,6 @@ impl OutputProfile {
         Self::ArchiveHevc,
         Self::WebmAv1,
     ];
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::UniversalMp4 => "Compatibilidade universal",
-            Self::EditingProres => "Edição profissional",
-            Self::ArchiveHevc => "Menor tamanho",
-            Self::WebmAv1 => "Web moderna",
-        }
-    }
     pub fn description(self) -> &'static str {
         match self {
             Self::UniversalMp4 => {

@@ -3,10 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub output_dir: Option<PathBuf>,
     pub overwrite: bool,
-    pub theme: ThemeChoice,
 }
 
 impl Default for Settings {
@@ -14,17 +14,8 @@ impl Default for Settings {
         Self {
             output_dir: None,
             overwrite: false,
-            theme: ThemeChoice::System,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ThemeChoice {
-    Light,
-    Dark,
-    #[default]
-    System,
 }
 
 impl Settings {
