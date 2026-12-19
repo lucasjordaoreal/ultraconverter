@@ -1,6 +1,10 @@
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::Duration,
 };
@@ -10,7 +14,8 @@ use eframe::glow::HasContext as _;
 
 use crate::{
     conversion::{
-        AdvancedOptions, ConversionProgress, ConversionRequest, ConversionResult, FfmpegEngine,
+        AdvancedOptions, ConversionError, ConversionProgress, ConversionRequest, ConversionResult,
+        FfmpegEngine,
     },
     hardware::{self, Acceleration},
     media_probe::{self, format_duration, format_size, MediaInfo},
@@ -37,6 +42,9 @@ enum AppEvent {
     ConversionFinished {
         id: u64,
         result: Result<ConversionResult, String>,
+    },
+    ConversionCancelled {
+        id: u64,
     },
     ConversionBatchFinished,
 }
@@ -182,8 +190,10 @@ pub struct UltraConverterApp {
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
     conversion_running: bool,
+    cancellation: Option<Arc<AtomicBool>>,
     batch_completed: usize,
     batch_failed: usize,
+    batch_cancelled: usize,
 }
 
 impl UltraConverterApp {
@@ -207,8 +217,10 @@ impl UltraConverterApp {
             event_tx,
             event_rx,
             conversion_running: false,
+            cancellation: None,
             batch_completed: 0,
             batch_failed: 0,
+            batch_cancelled: 0,
         }
     }
 
@@ -277,6 +289,7 @@ impl UltraConverterApp {
         let mut requests = Vec::new();
         self.batch_completed = 0;
         self.batch_failed = 0;
+        self.batch_cancelled = 0;
         for item in candidates {
             let output_dir = self.settings.output_dir.clone().unwrap_or_else(|| {
                 item.input
@@ -315,11 +328,18 @@ impl UltraConverterApp {
         }
 
         self.conversion_running = true;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.cancellation = Some(Arc::clone(&cancellation));
         self.notice = Some((format!("Conversão iniciada para {} arquivo(s).", requests.len()), false));
         let sender = self.event_tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
             for (id, request) in requests {
+                if cancellation.load(Ordering::Relaxed) {
+                    let _ = sender.send(AppEvent::ConversionCancelled { id });
+                    ctx.request_repaint();
+                    continue;
+                }
                 if !request.overwrite && request.output.exists() {
                     let message = format!(
                         "O destino {} já existe. Escolha outra pasta para evitar sobrescrever.",
@@ -336,12 +356,28 @@ impl UltraConverterApp {
                     break;
                 }
                 ctx.request_repaint();
-                let result = FfmpegEngine.convert_with_progress(&request, |progress| {
-                    let _ = sender.send(AppEvent::ConversionProgress { id, progress });
-                    ctx.request_repaint();
-                })
-                .map_err(|error| error.to_string());
-                let _ = sender.send(AppEvent::ConversionFinished { id, result });
+                let result =
+                    FfmpegEngine.convert_with_progress(&request, &cancellation, |progress| {
+                        let _ = sender.send(AppEvent::ConversionProgress { id, progress });
+                        ctx.request_repaint();
+                    });
+                match result {
+                    Ok(result) => {
+                        let _ = sender.send(AppEvent::ConversionFinished {
+                            id,
+                            result: Ok(result),
+                        });
+                    }
+                    Err(ConversionError::Cancelled) => {
+                        let _ = sender.send(AppEvent::ConversionCancelled { id });
+                    }
+                    Err(error) => {
+                        let _ = sender.send(AppEvent::ConversionFinished {
+                            id,
+                            result: Err(error.to_string()),
+                        });
+                    }
+                }
                 ctx.request_repaint();
             }
             let _ = sender.send(AppEvent::ConversionBatchFinished);
@@ -415,13 +451,26 @@ impl UltraConverterApp {
                         }
                     }
                 }
+                AppEvent::ConversionCancelled { id } => {
+                    self.batch_cancelled += 1;
+                    if let Some(item) = self.queue.items.iter_mut().find(|item| item.id == id) {
+                        item.state = JobState::Cancelled;
+                    }
+                    self.notice = Some(("Conversão cancelada.".into(), false));
+                }
                 AppEvent::ConversionBatchFinished => {
                     self.conversion_running = false;
+                    self.cancellation = None;
                     let completed = self.batch_completed;
                     let failed = self.batch_failed;
-                    if completed > 0 || failed > 0 {
+                    let cancelled = self.batch_cancelled;
+                    if completed > 0 || failed > 0 || cancelled > 0 {
                         self.notice = Some((
-                            format!("Lote finalizado: {completed} concluído(s), {failed} com erro."),
+                            if cancelled > 0 {
+                                format!("Lote interrompido: {completed} concluído(s), {failed} com erro, {cancelled} cancelado(s).")
+                            } else {
+                                format!("Lote finalizado: {completed} concluído(s), {failed} com erro.")
+                            },
                             failed > 0,
                         ));
                     }
@@ -459,6 +508,11 @@ impl eframe::App for UltraConverterApp {
         let mut choose_files = false;
         let mut choose_output = false;
         let mut start_conversion = false;
+        let mut cancel_conversion = false;
+        let cancellation_requested = self
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Relaxed));
 
         egui::TopBottomPanel::bottom("conversion_footer")
             .frame(
@@ -473,6 +527,8 @@ impl eframe::App for UltraConverterApp {
                     &p,
                     &self.queue,
                     self.conversion_running,
+                    cancellation_requested,
+                    &mut cancel_conversion,
                     &mut self.notice,
                 );
             });
@@ -529,6 +585,11 @@ impl eframe::App for UltraConverterApp {
         }
         if start_conversion {
             self.start(ctx);
+        }
+        if cancel_conversion {
+            if let Some(cancellation) = &self.cancellation {
+                cancellation.store(true, Ordering::Relaxed);
+            }
         }
 
         let dragging_files = !ctx.input(|input| input.raw.hovered_files.is_empty());
@@ -781,6 +842,9 @@ fn queue_section(
                                 }
                                 JobState::Failed(error) => {
                                     ui.label(RichText::new(error).size(11.0).color(p.warning));
+                                }
+                                JobState::Cancelled => {
+                                    ui.label(RichText::new("Conversão cancelada; você pode tentar novamente.").size(11.0).color(p.muted));
                                 }
                                 JobState::Ready | JobState::Analyzing => {}
                             }
@@ -1127,22 +1191,7 @@ fn advanced_section(
                 }
             });
         });
-        let reveal = spring_bool(ui.ctx(), ui.id().with("advanced_body"), *open, 0.3).max(0.0);
-        if reveal > 0.005 {
-            let width = ui.available_width();
-            let top = ui.cursor().min;
-            let body_height = if ui.available_width() < 760.0 {
-                260.0
-            } else {
-                175.0
-            };
-            let visible_height = body_height * reveal;
-            let clip = egui::Rect::from_min_size(top, Vec2::new(width, visible_height));
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, visible_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+        if *open {
             ui.add_space(13.0);
             let column_count = if ui.available_width() < 760.0 { 2 } else { 4 };
             egui::Grid::new("advanced_options_grid")
@@ -1229,8 +1278,6 @@ fn advanced_section(
             ui.add_space(12.0);
             ui.separator();
             ui.label(RichText::new(format!("Diagnóstico · FFmpeg {} · CPU {} · GPU {} · codificadores disponíveis: {}.", if hardware.ffmpeg_available { "encontrado" } else { "não encontrado" }, if hardware.cpu { "disponível" } else { "indisponível" }, hardware.gpu_name.as_deref().unwrap_or("não identificada"), if hardware.gpu_encoders.is_empty() { "nenhum encoder de hardware".to_owned() } else { hardware.gpu_encoders.join(", ") })).size(11.0).color(p.muted));
-                },
-            );
         }
     });
 }
@@ -1264,6 +1311,8 @@ fn footer(
     p: &Palette,
     queue: &ConversionQueue,
     conversion_running: bool,
+    cancellation_requested: bool,
+    cancel_conversion: &mut bool,
     notice: &mut Option<(String, bool)>,
 ) -> bool {
     let mut start = false;
@@ -1272,7 +1321,9 @@ fn footer(
     let completed = queue.items.iter().filter(|item| matches!(&item.state, JobState::Complete { .. })).count();
     let failed = queue.items.iter().filter(|item| matches!(&item.state, JobState::Failed(_))).count();
     ui.horizontal_wrapped(|ui| {
-        let status = if conversion_running {
+        let status = if cancellation_requested {
+            "Cancelando a conversão atual e os próximos arquivos da fila.".to_owned()
+        } else if conversion_running {
             "Conversão em andamento. O progresso de cada vídeo aparece na fila.".to_owned()
         } else if analyzing > 0 {
             format!("Analisando {analyzing} arquivo(s); a tela continua disponível durante essa etapa.")
@@ -1283,17 +1334,23 @@ fn footer(
         };
         ui.label(RichText::new(status).size(12.0).color(p.muted));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if conversion_running {
-                "Conversão em andamento".to_owned()
-            } else if analyzing > 0 {
-                "Aguarde a análise".to_owned()
-            } else if ready > 0 {
-                format!("Converter {ready} {}", if ready == 1 { "arquivo" } else { "arquivos" })
+            if conversion_running {
+                if !cancellation_requested {
+                    *cancel_conversion = quiet_button(ui, p, "Cancelar conversão").clicked();
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Cancelando..."));
+                }
             } else {
-                "Converter arquivos".to_owned()
-            };
-            let enabled = ready > 0 && analyzing == 0 && !conversion_running;
-            start = primary_cta(ui, p, &label, enabled).clicked();
+                let label = if analyzing > 0 {
+                    "Aguarde a análise".to_owned()
+                } else if ready > 0 {
+                    format!("Converter {ready} {}", if ready == 1 { "arquivo" } else { "arquivos" })
+                } else {
+                    "Converter arquivos".to_owned()
+                };
+                let enabled = ready > 0 && analyzing == 0;
+                start = primary_cta(ui, p, &label, enabled).clicked();
+            }
         });
     });
     if let Some((message, is_error)) = notice {
@@ -1533,13 +1590,15 @@ fn state_label(state: &JobState) -> String {
             None => "Convertendo".into(),
         },
         JobState::Complete { .. } => "Concluído".into(),
+        JobState::Cancelled => "Cancelado".into(),
         JobState::Failed(_) => "Requer atenção".into(),
     }
 }
 
 fn can_convert(item: &QueueItem) -> bool {
     item.state == JobState::Ready
-        || (item.info.is_some() && matches!(&item.state, JobState::Failed(_)))
+        || (item.info.is_some()
+            && matches!(&item.state, JobState::Failed(_) | JobState::Cancelled))
 }
 
 fn state_color(state: &JobState, p: &Palette) -> Color32 {

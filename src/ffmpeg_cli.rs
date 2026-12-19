@@ -5,6 +5,8 @@ use std::{
     process::Command,
 };
 
+use crate::util::configure_hidden_console;
+
 #[derive(Clone, Debug)]
 pub struct FfmpegTools {
     pub ffmpeg: PathBuf,
@@ -21,7 +23,9 @@ impl FfmpegTools {
             .or_else(|| find_executable("FFPROBE_PATH", "ffprobe.exe", "ffprobe"))
             .ok_or_else(|| "Não encontrei ffprobe.exe ao lado do FFmpeg nem no PATH.".to_owned())?;
 
-        let output = Command::new(&ffmpeg)
+        let mut command = Command::new(&ffmpeg);
+        configure_hidden_console(&mut command);
+        let output = command
             .args(["-hide_banner", "-encoders"])
             .output()
             .map_err(|error| format!("Não consegui iniciar o FFmpeg: {error}"))?;
@@ -84,7 +88,9 @@ fn find_executable(variable: &str, filename: &str, command: &str) -> Option<Path
         .or_else(|| {
             // Keep Windows command lookup as a fallback for PATH entries that rely on PATHEXT.
             let candidate = PathBuf::from(command);
-            Command::new(candidate)
+            let mut probe = Command::new(candidate);
+            configure_hidden_console(&mut probe);
+            probe
                 .arg("-version")
                 .output()
                 .ok()

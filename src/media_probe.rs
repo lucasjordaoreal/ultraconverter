@@ -6,6 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::ffmpeg_cli::FfmpegTools;
+use crate::util::configure_hidden_console;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MediaInfo {
@@ -55,7 +56,9 @@ pub fn inspect(path: &Path) -> Result<MediaInfo, ProbeError> {
         return Err(ProbeError::MissingFile);
     }
     let tools = FfmpegTools::discover().map_err(ProbeError::Ffmpeg)?;
-    let output = Command::new(tools.ffprobe)
+    let mut command = Command::new(tools.ffprobe);
+    configure_hidden_console(&mut command);
+    let output = command
         .args([
             "-v",
             "error",

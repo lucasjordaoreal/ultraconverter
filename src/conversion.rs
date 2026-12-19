@@ -2,10 +2,20 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{ffmpeg_cli::FfmpegTools, hardware::Acceleration, profiles::OutputProfile, util::remove_file_if_exists};
+use crate::{
+    ffmpeg_cli::FfmpegTools,
+    hardware::Acceleration,
+    profiles::OutputProfile,
+    util::{configure_hidden_console, remove_file_if_exists},
+};
 
 #[derive(Clone, Debug)]
 pub struct ConversionRequest {
@@ -52,6 +62,8 @@ pub enum ConversionError {
     EngineUnavailable(String),
     #[error("O codificador {0} não está disponível nesta instalação do FFmpeg.")]
     EncoderUnavailable(String),
+    #[error("Conversão cancelada.")]
+    Cancelled,
     #[error("A conversão falhou: {0}")]
     Processing(String),
 }
@@ -62,6 +74,7 @@ impl FfmpegEngine {
     pub fn convert_with_progress(
         &self,
         request: &ConversionRequest,
+        cancelled: &AtomicBool,
         mut on_progress: impl FnMut(ConversionProgress),
     ) -> Result<ConversionResult, ConversionError> {
         let tools = FfmpegTools::discover().map_err(ConversionError::EngineUnavailable)?;
@@ -76,19 +89,42 @@ impl FfmpegEngine {
         let mut used_cpu_fallback = false;
 
         let result = match request.acceleration {
-            Acceleration::Cpu => {
-                run_conversion(&tools.ffmpeg, request, &temp_output, cpu_encoder, false, &mut on_progress)
-            }
+            Acceleration::Cpu => run_conversion(
+                &tools.ffmpeg,
+                request,
+                &temp_output,
+                cpu_encoder,
+                false,
+                cancelled,
+                &mut on_progress,
+            ),
             Acceleration::Gpu => {
                 let encoder = gpu_encoder.ok_or_else(|| {
                     ConversionError::EncoderUnavailable(format!("um encoder GPU para {codec}"))
                 })?;
-                run_conversion(&tools.ffmpeg, request, &temp_output, encoder, true, &mut on_progress)
+                run_conversion(
+                    &tools.ffmpeg,
+                    request,
+                    &temp_output,
+                    encoder,
+                    true,
+                    cancelled,
+                    &mut on_progress,
+                )
             }
             Acceleration::Automatic => {
                 if let Some(encoder) = gpu_encoder {
-                    match run_conversion(&tools.ffmpeg, request, &temp_output, encoder, true, &mut on_progress) {
+                    match run_conversion(
+                        &tools.ffmpeg,
+                        request,
+                        &temp_output,
+                        encoder,
+                        true,
+                        cancelled,
+                        &mut on_progress,
+                    ) {
                         Ok(_) => Ok(encoder),
+                        Err(ConversionError::Cancelled) => Err(ConversionError::Cancelled),
                         Err(_) => {
                             let _ = remove_file_if_exists(&temp_output);
                             used_cpu_fallback = true;
@@ -100,11 +136,27 @@ impl FfmpegEngine {
                                 speed_factor: 0.0,
                                 message: "A GPU não concluiu; tentando novamente pela CPU.".into(),
                             });
-                            run_conversion(&tools.ffmpeg, request, &temp_output, cpu_encoder, false, &mut on_progress)
+                            run_conversion(
+                                &tools.ffmpeg,
+                                request,
+                                &temp_output,
+                                cpu_encoder,
+                                false,
+                                cancelled,
+                                &mut on_progress,
+                            )
                         }
                     }
                 } else {
-                    run_conversion(&tools.ffmpeg, request, &temp_output, cpu_encoder, false, &mut on_progress)
+                    run_conversion(
+                        &tools.ffmpeg,
+                        request,
+                        &temp_output,
+                        cpu_encoder,
+                        false,
+                        cancelled,
+                        &mut on_progress,
+                    )
                 }
             }
         };
@@ -116,6 +168,10 @@ impl FfmpegEngine {
                 return Err(error);
             }
         };
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = remove_file_if_exists(&temp_output);
+            return Err(ConversionError::Cancelled);
+        }
         if let Err(error) = publish_output(&temp_output, &request.output, request.overwrite) {
             let _ = remove_file_if_exists(&temp_output);
             return Err(ConversionError::Processing(error));
@@ -173,9 +229,11 @@ fn run_conversion(
     output: &Path,
     encoder: &'static str,
     gpu: bool,
+    cancelled: &AtomicBool,
     on_progress: &mut impl FnMut(ConversionProgress),
 ) -> Result<&'static str, ConversionError> {
     let mut command = Command::new(ffmpeg);
+    configure_hidden_console(&mut command);
     command.args([
         "-hide_banner",
         "-loglevel",
@@ -289,29 +347,59 @@ fn run_conversion(
         .stderr
         .take()
         .ok_or_else(|| ConversionError::EngineUnavailable("Não foi possível ler os erros do FFmpeg.".into()))?;
-    let stderr_reader = std::thread::spawn(move || {
+    let stderr_reader = thread::spawn(move || {
         let mut text = String::new();
         let mut reader = BufReader::new(stderr);
         let _ = reader.read_to_string(&mut text);
         text
     });
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let progress_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+            if bytes == 0 {
+                return Ok::<(), String>(());
+            }
+            if let Some(value) = line
+                .strip_prefix("out_time_us=")
+                .or_else(|| line.strip_prefix("out_time_ms="))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+            {
+                if progress_tx.send(value).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    });
 
     let started = Instant::now();
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let bytes = stdout_reader
-            .read_line(&mut line)
-            .map_err(|error| ConversionError::Processing(format!("Não foi possível ler o progresso: {error}")))?;
-        if bytes == 0 {
-            break;
+    let status = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = progress_reader.join();
+            let _ = stderr_reader.join();
+            return Err(ConversionError::Cancelled);
         }
-        if let Some(value) = line
-            .strip_prefix("out_time_us=")
-            .or_else(|| line.strip_prefix("out_time_ms="))
-            .and_then(|value| value.trim().parse::<f64>().ok())
-        {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = progress_reader.join();
+                let _ = stderr_reader.join();
+                return Err(ConversionError::Processing(format!(
+                    "Não foi possível aguardar o FFmpeg: {error}"
+                )));
+            }
+        }
+        if let Ok(value) = progress_rx.recv_timeout(Duration::from_millis(100)) {
             let media_seconds = value / 1_000_000.0;
             let elapsed_seconds = started.elapsed().as_secs_f64();
             let percent = request
@@ -331,12 +419,36 @@ fn run_conversion(
                 message: format!("Convertendo com {encoder}"),
             });
         }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|error| ConversionError::Processing(format!("Não foi possível aguardar o FFmpeg: {error}")))?;
+    };
+    let progress_result = progress_reader
+        .join()
+        .map_err(|_| {
+            ConversionError::Processing("A leitura do progresso do FFmpeg foi interrompida.".into())
+        })?;
     let stderr = stderr_reader.join().unwrap_or_default();
+    progress_result.map_err(|error| {
+        ConversionError::Processing(format!("Não foi possível ler o progresso: {error}"))
+    })?;
+    while let Ok(value) = progress_rx.try_recv() {
+        let media_seconds = value / 1_000_000.0;
+        let elapsed_seconds = started.elapsed().as_secs_f64();
+        let percent = request
+            .input_duration_seconds
+            .filter(|duration| *duration > 0.0)
+            .map(|duration| (media_seconds / duration).clamp(0.0, 0.999) as f32);
+        on_progress(ConversionProgress {
+            percent,
+            elapsed_seconds,
+            media_seconds,
+            total_seconds: request.input_duration_seconds,
+            speed_factor: if elapsed_seconds > 0.0 {
+                media_seconds / elapsed_seconds
+            } else {
+                0.0
+            },
+            message: format!("Convertendo com {encoder}"),
+        });
+    }
     if status.success() {
         Ok(encoder)
     } else {

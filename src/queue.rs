@@ -19,6 +19,7 @@ pub enum JobState {
         encoder: String,
         used_cpu_fallback: bool,
     },
+    Cancelled,
     Failed(String),
 }
 
