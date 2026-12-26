@@ -211,12 +211,16 @@ impl UltraConverterApp {
                     .to_owned()
             });
             let mut output = output_dir.join(item.input.file_stem().unwrap_or_default());
-            output.set_extension(match self.advanced.container.as_str() {
-                "MP4" => "mp4",
-                "MOV" => "mov",
-                "MXF" => "mxf",
-                "WebM" => "webm",
-                _ => self.profile.extension(),
+            output.set_extension(if self.profile == OutputProfile::AudioMp3 {
+                self.profile.extension()
+            } else {
+                match self.advanced.container.as_str() {
+                    "MP4" => "mp4",
+                    "MOV" => "mov",
+                    "MXF" => "mxf",
+                    "WebM" => "webm",
+                    _ => self.profile.extension(),
+                }
             });
             let request = ConversionRequest {
                 input: item.input,

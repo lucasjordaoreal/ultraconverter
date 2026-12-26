@@ -78,8 +78,17 @@ impl FfmpegEngine {
         mut on_progress: impl FnMut(ConversionProgress),
     ) -> Result<ConversionResult, ConversionError> {
         let tools = FfmpegTools::discover().map_err(ConversionError::EngineUnavailable)?;
-        let codec = selected_video_codec(request);
-        let cpu_encoder = cpu_encoder(&codec);
+        let audio_only = request.profile == OutputProfile::AudioMp3;
+        let codec = if audio_only {
+            "mp3".to_owned()
+        } else {
+            selected_video_codec(request)
+        };
+        let cpu_encoder = if audio_only {
+            "libmp3lame"
+        } else {
+            cpu_encoder(&codec)
+        };
         if !tools.encoders.contains(cpu_encoder) {
             return Err(ConversionError::EncoderUnavailable(cpu_encoder.to_owned()));
         }
@@ -88,8 +97,8 @@ impl FfmpegEngine {
         let temp_output = temporary_output_path(&request.output);
         let mut used_cpu_fallback = false;
 
-        let result = match request.acceleration {
-            Acceleration::Cpu => run_conversion(
+        let result = match (audio_only, request.acceleration) {
+            (true, _) => run_conversion(
                 &tools.ffmpeg,
                 request,
                 &temp_output,
@@ -98,7 +107,16 @@ impl FfmpegEngine {
                 cancelled,
                 &mut on_progress,
             ),
-            Acceleration::Gpu => {
+            (_, Acceleration::Cpu) => run_conversion(
+                &tools.ffmpeg,
+                request,
+                &temp_output,
+                cpu_encoder,
+                false,
+                cancelled,
+                &mut on_progress,
+            ),
+            (_, Acceleration::Gpu) => {
                 let encoder = gpu_encoder.ok_or_else(|| {
                     ConversionError::EncoderUnavailable(format!("um encoder GPU para {codec}"))
                 })?;
@@ -112,7 +130,7 @@ impl FfmpegEngine {
                     &mut on_progress,
                 )
             }
-            Acceleration::Automatic => {
+            (_, Acceleration::Automatic) => {
                 if let Some(encoder) = gpu_encoder {
                     match run_conversion(
                         &tools.ffmpeg,
@@ -195,6 +213,7 @@ fn selected_video_codec(request: &ConversionRequest) -> String {
             OutputProfile::EditingProres => "prores",
             OutputProfile::ArchiveHevc => "hevc",
             OutputProfile::WebmAv1 => "av1",
+            OutputProfile::AudioMp3 => "mp3",
         },
     }
     .to_owned()
@@ -245,10 +264,15 @@ fn run_conversion(
         "-nostats",
     ]);
     command.arg("-i").arg(&request.input);
-    command.args(["-map", "0:v?", "-map", "0:a?"]);
-    command.args(["-c:v", encoder]);
+    let audio_only = request.profile == OutputProfile::AudioMp3;
+    if audio_only {
+        command.args(["-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "320k"]);
+    } else {
+        command.args(["-map", "0:v?", "-map", "0:a?"]);
+        command.args(["-c:v", encoder]);
+    }
 
-    if gpu {
+    if !audio_only && gpu {
         if encoder.ends_with("_nvenc") {
             command.args(["-preset", "p5"]);
             if request.advanced.bitrate.trim().is_empty() {
@@ -277,7 +301,7 @@ fn run_conversion(
                 command.args(["-global_quality", &quality_value(request, 23)]);
             }
         }
-    } else {
+    } else if !audio_only {
         match encoder {
             "libsvtav1" => {
                 command.args(["-preset", "6"]);
@@ -300,37 +324,42 @@ fn run_conversion(
         };
     }
 
-    if !request.advanced.bitrate.trim().is_empty() {
+    if !audio_only && !request.advanced.bitrate.trim().is_empty() {
         command.args(["-b:v", request.advanced.bitrate.trim()]);
     }
-    command.args([
-        "-c:a",
-        audio_encoder(request.advanced.audio_codec.as_str(), request.profile),
-    ]);
-    if matches!(request.advanced.audio_codec.as_str(), "Automático" | "")
-        && request.profile == OutputProfile::EditingProres
-    {
-        command.args(["-c:a", "pcm_s16le"]);
-    }
-    if let Some(rate) = frame_rate(&request.advanced.frame_rate) {
-        command.args(["-r", rate]);
-    }
-    if let Some((width, height)) = resolution(&request.advanced.resolution) {
+    if !audio_only {
         command.args([
-            "-vf",
-            &format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"),
+            "-c:a",
+            audio_encoder(request.advanced.audio_codec.as_str(), request.profile),
         ]);
+        if matches!(request.advanced.audio_codec.as_str(), "Automático" | "")
+            && request.profile == OutputProfile::EditingProres
+        {
+            command.args(["-c:a", "pcm_s16le"]);
+        }
+        if let Some(rate) = frame_rate(&request.advanced.frame_rate) {
+            command.args(["-r", rate]);
+        }
+        if let Some((width, height)) = resolution(&request.advanced.resolution) {
+            command.args([
+                "-vf",
+                &format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"),
+            ]);
+        }
+        let pixel_format = match request.advanced.bit_depth.as_str() {
+            "8 bits" => Some("yuv420p"),
+            "10 bits" => Some("yuv420p10le"),
+            "12 bits" => Some("yuv420p12le"),
+            _ => None,
+        };
+        if let Some(pixel_format) = pixel_format {
+            command.args(["-pix_fmt", pixel_format]);
+        }
     }
-    let pixel_format = match request.advanced.bit_depth.as_str() {
-        "8 bits" => Some("yuv420p"),
-        "10 bits" => Some("yuv420p10le"),
-        "12 bits" => Some("yuv420p12le"),
-        _ => None,
-    };
-    if let Some(pixel_format) = pixel_format {
-        command.args(["-pix_fmt", pixel_format]);
-    }
-    if request.advanced.container == "MP4" || output.extension().is_some_and(|ext| ext == "mp4") {
+    if !audio_only
+        && (request.advanced.container == "MP4"
+            || output.extension().is_some_and(|ext| ext == "mp4"))
+    {
         command.args(["-movflags", "+faststart"]);
     }
     command.arg(output);
@@ -339,14 +368,12 @@ fn run_conversion(
     let mut child = command
         .spawn()
         .map_err(|error| ConversionError::EngineUnavailable(error.to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ConversionError::EngineUnavailable("Não foi possível ler o progresso do FFmpeg.".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| ConversionError::EngineUnavailable("Não foi possível ler os erros do FFmpeg.".into()))?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        ConversionError::EngineUnavailable("Não foi possível ler o progresso do FFmpeg.".into())
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        ConversionError::EngineUnavailable("Não foi possível ler os erros do FFmpeg.".into())
+    })?;
     let stderr_reader = thread::spawn(move || {
         let mut text = String::new();
         let mut reader = BufReader::new(stderr);
@@ -420,11 +447,9 @@ fn run_conversion(
             });
         }
     };
-    let progress_result = progress_reader
-        .join()
-        .map_err(|_| {
-            ConversionError::Processing("A leitura do progresso do FFmpeg foi interrompida.".into())
-        })?;
+    let progress_result = progress_reader.join().map_err(|_| {
+        ConversionError::Processing("A leitura do progresso do FFmpeg foi interrompida.".into())
+    })?;
     let stderr = stderr_reader.join().unwrap_or_default();
     progress_result.map_err(|error| {
         ConversionError::Processing(format!("Não foi possível ler o progresso: {error}"))
@@ -532,7 +557,6 @@ fn publish_output(temp: &Path, output: &Path, overwrite: bool) -> Result<(), Str
     std::fs::rename(temp, output)
         .map_err(|error| format!("Não foi possível salvar o arquivo convertido: {error}"))
 }
-
 
 // ============================================
 // FIM DA IMPLEMENTAÇÃO ASSÍNCRONA - PARTE 1

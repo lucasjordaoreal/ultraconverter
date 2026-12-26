@@ -522,7 +522,7 @@ fn profiles_section(ui: &mut egui::Ui, p: &Palette, selected: &mut OutputProfile
     });
     ui.add_space(SPACE_2);
     let gap = 8.0;
-    let width = ((ui.available_width() - gap * 3.0) / 4.0).max(130.0);
+    let width = ((ui.available_width() - gap * 4.0) / 5.0).max(130.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for profile in OutputProfile::ALL {
@@ -587,6 +587,7 @@ fn profile_labels(profile: OutputProfile) -> (&'static str, &'static str) {
         OutputProfile::EditingProres => ("Edição profissional", "MOV · ProRes"),
         OutputProfile::ArchiveHevc => ("Arquivo compacto", "MP4 · HEVC"),
         OutputProfile::WebmAv1 => ("Web", "WebM · AV1"),
+        OutputProfile::AudioMp3 => ("Áudio", "MP3 · 320 kbps"),
     }
 }
 
