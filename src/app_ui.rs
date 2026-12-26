@@ -72,6 +72,7 @@ impl eframe::App for UltraConverterApp {
                     self.conversion_running,
                     dragging_files,
                     &mut self.queue_manager_open,
+                    &mut self.notice,
                 );
                 ui.add_space(18.0);
                 profiles_section(ui, &p, &mut self.profile);
@@ -115,6 +116,7 @@ impl eframe::App for UltraConverterApp {
             &mut self.queue_page,
             &mut self.queue,
             self.conversion_running,
+            &mut self.notice,
         );
     }
 }
@@ -126,6 +128,7 @@ fn queue_section(
     conversion_running: bool,
     dragging_files: bool,
     queue_manager_open: &mut bool,
+    notice: &mut Option<(String, bool)>,
 ) -> bool {
     let count = queue.items.len();
     let mut clear_queue = false;
@@ -304,7 +307,7 @@ fn queue_section(
             for item in queue.items.iter().take(4) {
                 let removable = !conversion_running
                     && !matches!(&item.state, JobState::Queued | JobState::Converting { .. });
-                if queue_item_row(ui, p, item, removable) {
+                if queue_item_row(ui, p, item, removable, notice) {
                     remove_id = Some(item.id);
                 }
                 ui.add_space(SPACE_1);
@@ -356,7 +359,13 @@ fn queue_section(
     false
 }
 
-fn queue_item_row(ui: &mut egui::Ui, p: &Palette, item: &QueueItem, removable: bool) -> bool {
+fn queue_item_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    item: &QueueItem,
+    removable: bool,
+    notice: &mut Option<(String, bool)>,
+) -> bool {
     let mut remove = false;
     let reveal_id = egui::Id::new(("queue_item_reveal", item.id));
     let now = ui.ctx().input(|input| input.time);
@@ -390,7 +399,12 @@ fn queue_item_row(ui: &mut egui::Ui, p: &Palette, item: &QueueItem, removable: b
             );
 
             ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - 112.0).max(120.0));
+                let action_width = if matches!(&item.state, JobState::Complete { .. }) {
+                    220.0
+                } else {
+                    112.0
+                };
+                ui.set_max_width((ui.available_width() - action_width).max(120.0));
                 ui.label(
                     RichText::new(item.input.file_name().unwrap_or_default().to_string_lossy())
                         .font(ui_font("SF Pro Semibold", 12.0))
@@ -439,6 +453,44 @@ fn queue_item_row(ui: &mut egui::Ui, p: &Palette, item: &QueueItem, removable: b
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let JobState::Complete { output, .. } = &item.state {
+                    if animated_button(
+                        ui,
+                        p,
+                        true,
+                        egui::Button::new(
+                            RichText::new("Abrir local")
+                                .font(ui_font("SF Compact", 11.0))
+                                .strong()
+                                .color(p.text),
+                        )
+                        .fill(p.action_yellow)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(92.0, 30.0)),
+                        6,
+                    )
+                    .on_hover_text("Abrir a pasta e selecionar o arquivo convertido")
+                    .clicked()
+                    {
+                        if let Err(error) = crate::util::open_file_location(output) {
+                            *notice = Some((
+                                format!("Não foi possível abrir o local do arquivo: {error}"),
+                                true,
+                            ));
+                        }
+                    }
+                    ui.label(
+                        RichText::new(state_label(&item.state))
+                            .font(ui_font("SF Compact", 11.0))
+                            .color(state_color(&item.state, p)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(state_label(&item.state))
+                            .font(ui_font("SF Compact", 11.0))
+                            .color(state_color(&item.state, p)),
+                    );
+                }
                 if removable
                     && animated_button(
                         ui,
@@ -457,12 +509,6 @@ fn queue_item_row(ui: &mut egui::Ui, p: &Palette, item: &QueueItem, removable: b
                     .clicked()
                 {
                     remove = true;
-                } else {
-                    ui.label(
-                        RichText::new(state_label(&item.state))
-                            .font(ui_font("SF Compact", 11.0))
-                            .color(state_color(&item.state, p)),
-                    );
                 }
             });
         });
@@ -824,6 +870,7 @@ fn queue_manager_window(
     page: &mut usize,
     queue: &mut ConversionQueue,
     conversion_running: bool,
+    notice: &mut Option<(String, bool)>,
 ) {
     if !*open {
         return;
@@ -857,7 +904,7 @@ fn queue_manager_window(
             for item in &queue.items[start..end] {
                 let removable = !conversion_running
                     && !matches!(&item.state, JobState::Queued | JobState::Converting { .. });
-                if queue_item_row(ui, p, item, removable) {
+                if queue_item_row(ui, p, item, removable, notice) {
                     remove_id = Some(item.id);
                 }
                 ui.add_space(SPACE_1);

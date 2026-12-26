@@ -44,6 +44,7 @@ enum AppEvent {
     },
     ConversionFinished {
         id: u64,
+        output: PathBuf,
         result: Result<ConversionResult, String>,
     },
     ConversionCancelled {
@@ -65,6 +66,7 @@ struct Palette {
     hover: Color32,
     good: Color32,
     warning: Color32,
+    action_yellow: Color32,
 }
 
 impl Palette {
@@ -81,6 +83,7 @@ impl Palette {
             hover: Color32::from_rgb(241, 247, 255),
             good: Color32::from_rgb(52, 199, 89),
             warning: Color32::from_rgb(255, 59, 48),
+            action_yellow: Color32::from_rgb(255, 204, 0),
         }
     }
 }
@@ -272,6 +275,7 @@ impl UltraConverterApp {
                     );
                     let _ = sender.send(AppEvent::ConversionFinished {
                         id,
+                        output: request.output.clone(),
                         result: Err(message),
                     });
                     ctx.request_repaint();
@@ -290,6 +294,7 @@ impl UltraConverterApp {
                     Ok(result) => {
                         let _ = sender.send(AppEvent::ConversionFinished {
                             id,
+                            output: request.output.clone(),
                             result: Ok(result),
                         });
                     }
@@ -299,6 +304,7 @@ impl UltraConverterApp {
                     Err(error) => {
                         let _ = sender.send(AppEvent::ConversionFinished {
                             id,
+                            output: request.output.clone(),
                             result: Err(error.to_string()),
                         });
                     }
@@ -352,7 +358,7 @@ impl UltraConverterApp {
                         };
                     }
                 }
-                AppEvent::ConversionFinished { id, result } => {
+                AppEvent::ConversionFinished { id, output, result } => {
                     match &result {
                         Ok(_) => self.batch_completed += 1,
                         Err(_) => self.batch_failed += 1,
@@ -374,6 +380,7 @@ impl UltraConverterApp {
                                     )
                                 };
                                 item.state = JobState::Complete {
+                                    output,
                                     encoder: result.video_encoder,
                                     used_cpu_fallback: result.used_cpu_fallback,
                                 };

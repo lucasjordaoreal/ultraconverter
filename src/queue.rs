@@ -16,6 +16,7 @@ pub enum JobState {
         message: String,
     },
     Complete {
+        output: PathBuf,
         encoder: String,
         used_cpu_fallback: bool,
     },
